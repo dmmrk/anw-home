@@ -172,7 +172,7 @@ def handle_excluded_skus_command(message):
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
-            "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
+            "Привет!\n\n"
             "Выберите одну из опций ниже:",
             call.message.chat.id,
             call.message.message_id,
@@ -311,4 +311,5 @@ if __name__ == '__main__':
     
     print("Bot started and is now listening for commands. Scheduled checker is also running.")
     bot.polling(none_stop=True)
+    
     
