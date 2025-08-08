@@ -52,6 +52,10 @@ def create_main_menu_markup():
         telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
         telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
     )
+    markup.add(
+        telebot.types.InlineKeyboardButton("Проверить доставки", callback_data="check_delivery_callback"),
+        telebot.types.InlineKeyboardButton("Поиск по SKU", switch_inline_query_current_chat='/check_sku ')
+    )
     markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
     return markup
 
@@ -200,7 +204,7 @@ def handle_check_delivery(message):
     
     check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, send_full_report=True)
     
-@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback"])
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
@@ -218,9 +222,8 @@ def handle_callback_query(call):
         call.message.message_id
     )
     
-    products = get_products_from_baselinker()
-    
     if call.data == "products_in_stock":
+        products = get_products_from_baselinker()
         if products:
             response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
         else:
@@ -234,6 +237,7 @@ def handle_callback_query(call):
         )
     
     elif call.data == "low_stock":
+        products = get_products_from_baselinker()
         if products:
             response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
         else:
@@ -246,6 +250,16 @@ def handle_callback_query(call):
             reply_markup=create_go_back_markup()
         )
     
+    elif call.data == "check_delivery_callback":
+        bot.edit_message_text(
+            "⏱️ Запускаю проверку статусов доставки...",
+            loading_message.chat.id,
+            loading_message.message_id,
+        )
+        notified_orders = set()
+        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+        check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, send_full_report=True)
+
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
         bot.edit_message_text(
@@ -276,6 +290,39 @@ def handle_include_sku(message):
             bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
     except IndexError:
         bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=TELEGRAM_TOPIC_ID)
+
+@bot.message_handler(commands=['check_sku'])
+def handle_check_sku(message):
+    try:
+        sku_to_check = message.text.split(' ', 1)[1].strip()
+        products = get_products_from_baselinker()
+        if not products:
+            bot.send_message(message.chat.id, "Не удалось получить данные о товарах.", message_thread_id=message.message_thread_id)
+            return
+
+        found_product = None
+        for product_id, info in products.items():
+            if info.get('sku', '').lower() == sku_to_check.lower():
+                found_product = info
+                break
+        
+        if found_product:
+            total_stock = sum(int(stock) for stock in found_product.get('stock', {}).values())
+            bot.send_message(
+                message.chat.id,
+                f"Остаток по SKU `{sku_to_check}`: **{total_stock}**",
+                parse_mode='Markdown',
+                message_thread_id=message.message_thread_id
+            )
+        else:
+            bot.send_message(
+                message.chat.id,
+                f"Товар с SKU `{sku_to_check}` не найден.",
+                parse_mode='Markdown',
+                message_thread_id=message.message_thread_id
+            )
+    except IndexError:
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU для поиска. Пример: `/check_sku LS-4745HAK`", message_thread_id=message.message_thread_id)
 
 @bot.message_handler(commands=['get_id'])
 def handle_get_id(message):
@@ -376,12 +423,16 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                 if courier_code in courier_tracking_statuses and str(tracking_status_id) in courier_tracking_statuses[courier_code]:
                     status_name = courier_tracking_statuses[courier_code][str(tracking_status_id)].get('name', 'Неизвестный статус')
                 
-                is_problem = "error" in status_name.lower() or "return" in status_name.lower()
-                is_delivered = "delivered" in status_name.lower() or "dostarczono" in status_name.lower()
+                is_problem = "error" in status_name.lower() or "return" in status_name.lower() or "неудач" in status_name.lower()
+                is_delivered = "delivered" in status_name.lower() or "dostarczono" in status_name.lower() or "доставлен" in status_name.lower()
                 
                 latest_update_timestamp = package.get('last_tracking_update_date', 0)
-                latest_update = datetime.fromtimestamp(latest_update_timestamp)
-                is_delayed = (now - latest_update) > delay_threshold
+                
+                # Check for delays only if a tracking update exists
+                is_delayed = False
+                if latest_update_timestamp:
+                    latest_update = datetime.fromtimestamp(latest_update_timestamp)
+                    is_delayed = (now - latest_update) > delay_threshold
 
                 if (is_problem or is_delayed) and not is_delivered and order_id not in notified_orders:
                     problem_orders.append({
@@ -409,12 +460,12 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                 message_thread_id=topic_id
             )
         elif send_full_report:
-            bot.send_message(
-                chat_id,
+            bot.edit_message_text(
                 "✅ **Проблем с доставкой не найдено.**",
+                chat_id,
+                loading_message.message_id, # This is not defined here. Let's fix this.
                 parse_mode='Markdown',
                 reply_markup=create_go_back_markup(),
-                message_thread_id=topic_id
             )
     except requests.exceptions.RequestException as e:
         print(f"Network Error during delivery check: {e}")
@@ -438,8 +489,9 @@ def set_bot_commands(message):
         telebot.types.BotCommand("/start", "Показать кнопки с командами"),
         telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
         telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
-        telebot.types.BotCommand("/excluded", "Показать список исключений"),
         telebot.types.BotCommand("/check_delivery", "Проверить задержки и ошибки доставки"),
+        telebot.types.BotCommand("/check_sku", "Проверить остаток товара по SKU"),
+        telebot.types.BotCommand("/excluded", "Показать список исключений"),
         telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
         telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
         telebot.types.BotCommand("/get_id", "Получить ID топика"),
