@@ -28,11 +28,13 @@ TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
 DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
-if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID]):
+INVENTORY_ID = os.environ.get('INVENTORY_ID')
+TARGET_WAREHOUSE_ID = os.environ.get('TARGET_WAREHOUSE_ID')
+
+if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID, INVENTORY_ID, TARGET_WAREHOUSE_ID]):
     logging.error("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
-INVENTORY_ID = "59083"
 STOCK_THRESHOLD = 10
 CHECK_INTERVAL_STOCK = 3600  # 1 час
 CHECK_INTERVAL_DELIVERY = 86400  # 24 часа
@@ -82,9 +84,10 @@ def call_baselinker_api(method, parameters=None):
         error_message = f"🚨 *Ошибка API Baselinker ({method}):* Не удалось выполнить запрос. Подробности: `{e}`"
         logging.error(f"API request failed for {method}: {e}")
         if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
-            bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
-        else:
-            print(f"Error: {error_message}")
+            try:
+                bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+            except Exception as tg_e:
+                logging.error(f"Failed to send Telegram message on API error: {tg_e}")
         return None
 
 def create_main_menu_markup():
@@ -118,39 +121,60 @@ def create_excluded_list_markup():
     markup.add(telebot.types.InlineKeyboardButton("🔙 Главное меню", callback_data="main_menu"))
     return markup
 
-def get_products_from_baselinker():
-    """Получает полный список товаров из Baselinker."""
-    logging.info("Starting to fetch products from Baselinker.")
-    response = call_baselinker_api("getInventoryProductsList", {"inventory_id": INVENTORY_ID})
+def get_all_products_details():
+    """Получает полный список товаров с SKU, EAN и т.д."""
+    logging.info("Starting to fetch all products details.")
+    parameters = {"inventory_id": INVENTORY_ID}
+    response = call_baselinker_api("getInventoryProductsList", parameters)
     if response and response.get("status") == "SUCCESS":
-        logging.info("Successfully fetched products.")
+        logging.info("Successfully fetched all product details.")
         return response.get("products", {})
-    logging.error("Failed to fetch products.")
+    logging.error("Failed to fetch all products details.")
     return None
 
-def get_formatted_products(products, threshold=None, in_stock_only=False):
-    """Форматирует список товаров для отправки в Telegram."""
-    if not products:
-        return "Не удалось получить данные о товарах."
+def get_stock_from_specific_warehouse():
+    """Получает остатки товаров только с целевого склада."""
+    logging.info(f"Starting to fetch stock from warehouse {TARGET_WAREHOUSE_ID}.")
+    parameters = {
+        "inventory_id": INVENTORY_ID,
+        "warehouse_id": TARGET_WAREHOUSE_ID
+    }
+    response = call_baselinker_api("getInventoryProductsStock", parameters)
+    if response and response.get("status") == "SUCCESS":
+        logging.info("Successfully fetched stock from warehouse.")
+        return response.get("products", {})
+    logging.error("Failed to fetch stock from warehouse.")
+    return None
+
+def get_formatted_products(products_details, products_stock, threshold=None, in_stock_only=False):
+    """Форматирует список товаров для отправки в Telegram, объединяя данные из двух запросов."""
+    if not products_details or not products_stock:
+        return "Не удалось получить данные о товарах или остатках."
     
     message_lines = []
-    for product_id, info in products.items():
-        try:
-            sku = info.get('sku', 'N/A')
-            total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
+    
+    # Ключ для получения данных о складе может быть 'bl_ID' или 'fulfillment_ID'
+    warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
+    warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
 
+    for product_id, details in products_details.items():
+        try:
+            sku = details.get('sku', 'N/A')
+            
+            stock_info = products_stock.get(str(product_id), {}).get('stock', {})
+            total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+            
             is_in_stock = total_stock > 0
             is_low_stock = total_stock <= STOCK_THRESHOLD
             is_excluded = sku in excluded_skus
-
+            
             if not is_excluded:
                 if in_stock_only and is_in_stock:
                     message_lines.append((sku, total_stock))
                 elif threshold is not None and is_low_stock:
                     message_lines.append((sku, total_stock))
-                elif threshold is None and not in_stock_only:
-                    message_lines.append((sku, total_stock))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as e:
+            logging.error(f"Error processing product {product_id}: {e}")
             continue
     
     # Сортировка от большего к меньшему
@@ -180,12 +204,10 @@ def get_formatted_excluded_skus():
     message += "\nЧтобы добавить или удалить SKU, нажмите на кнопку ниже или используйте команды:\n"
     return message
 
-# --- ЛОГИКА ДЛЯ ДОСТАВОК ---
+# --- ЛОГИКА ДЛЯ ДОСТАВОК (без изменений) ---
 
 def get_delivery_data(days=14):
-    """
-    Получает данные о посылках для всех заказов за последние N дней.
-    """
+    """Получает данные о посылках для всех заказов за последние N дней."""
     logging.info(f"Fetching orders for the last {days} days...")
     date_from = int(time.time()) - (86400 * days)
     parameters = {
@@ -402,13 +424,25 @@ def scheduled_stock_checker():
     notified_products = set()
     while True:
         logging.info(f"[{time.ctime()}] Starting scheduled stock check.")
-        products = get_products_from_baselinker()
-        if products:
-            low_stock_items_data = [
-                (info.get('sku', 'N/A'), sum(int(stock) for stock in info.get('stock', {}).values()))
-                for product_id, info in products.items()
-                if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
-            ]
+        products_details = get_all_products_details()
+        products_stock = get_stock_from_specific_warehouse()
+        
+        if products_details and products_stock:
+            low_stock_items_data = []
+            
+            warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
+            warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
+
+            for product_id, details in products_details.items():
+                sku = details.get('sku', '')
+                if sku in excluded_skus:
+                    continue
+
+                stock_info = products_stock.get(str(product_id), {}).get('stock', {})
+                total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+
+                if total_stock <= STOCK_THRESHOLD:
+                    low_stock_items_data.append((sku, total_stock))
 
             low_stock_items_data.sort(key=lambda x: x[1], reverse=True)
             
@@ -430,6 +464,9 @@ def scheduled_stock_checker():
                     logging.error(f"Failed to send Telegram message in scheduled check: {e}")
             else:
                 logging.info("No new low-stock items found.")
+        else:
+            logging.error("Scheduled check failed to get product data.")
+            
         logging.info(f"Stock check finished. Next check in {CHECK_INTERVAL_STOCK} seconds.")
         time.sleep(CHECK_INTERVAL_STOCK)
 
@@ -464,18 +501,20 @@ def send_welcome(message):
 
 @bot.message_handler(commands=['in_stock'])
 def handle_in_stock(message):
-    products = get_products_from_baselinker()
-    if products:
-        response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
+    products_details = get_all_products_details()
+    products_stock = get_stock_from_specific_warehouse()
+    if products_details and products_stock:
+        response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_details, products_stock, in_stock_only=True)
     else:
         response_message = "Не удалось получить список товаров."
     send_long_message(message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['low_stock'])
 def handle_low_stock(message):
-    products = get_products_from_baselinker()
-    if products:
-        response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
+    products_details = get_all_products_details()
+    products_stock = get_stock_from_specific_warehouse()
+    if products_details and products_stock:
+        response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_details, products_stock, threshold=STOCK_THRESHOLD)
     else:
         response_message = "Не удалось получить список товаров."
     send_long_message(message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
@@ -488,23 +527,55 @@ def handle_excluded_skus_command(message):
 @bot.message_handler(commands=['find_sku'])
 def handle_find_sku(message):
     try:
-        sku_to_find = message.text.split(' ', 1)[1].strip()
-        products = get_products_from_baselinker()
-        found_product = None
-        for product_id, info in products.items():
-            if info.get('sku') == sku_to_find:
-                found_product = info
-                break
-        
-        if found_product:
-            total_stock = sum(int(stock) for stock in found_product.get('stock', {}).values())
-            response_message = f"🔍 Остаток по SKU `{sku_to_find}`: **{total_stock}**"
-        else:
-            response_message = f"🔍 Товар с SKU `{sku_to_find}` не найден."
-        
-        bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
+        search_query = message.text.split(' ', 1)[1].strip().upper()
+        if not search_query:
+            raise IndexError
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU для поиска. Пример: `/find_sku HD-4444BK`", parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
+        bot.send_message(message.chat.id, "Пожалуйста, укажите часть артикула для поиска. Пример: `/find_sku HD-444`", parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
+        return
+
+    loading_message = bot.send_message(message.chat.id, "⏱️ Ищу совпадения...", message_thread_id=STOCK_TOPIC_ID)
+
+    try:
+        products_details = get_all_products_details()
+        products_stock = get_stock_from_specific_warehouse()
+        
+        if not products_details or not products_stock:
+            bot.edit_message_text("Не удалось получить данные о товарах для поиска.", message.chat.id, loading_message.message_id)
+            return
+
+        found_products = []
+        warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
+        warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
+
+        for product_id, details in products_details.items():
+            sku = details.get('sku', '')
+            
+            if search_query in sku.upper():
+                stock_info = products_stock.get(str(product_id), {}).get('stock', {})
+                total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+                
+                found_products.append({'sku': sku, 'stock': total_stock})
+        
+        if found_products:
+            found_products.sort(key=lambda x: x['stock'], reverse=True)
+            
+            response_message = f"🔍 *Результаты поиска по `{search_query}`:*\n\n"
+            for product in found_products:
+                response_message += f"`{product['sku']}` - **{product['stock']}**\n"
+            
+            send_long_message(message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
+        else:
+            bot.edit_message_text(f"🔍 Совпадений для артикула `{search_query}` не найдено.", message.chat.id, loading_message.message_id)
+
+    except Exception as e:
+        logging.error(f"Error in find_sku handler: {e}")
+        bot.edit_message_text("Произошла ошибка при поиске. Попробуйте ещё раз.", message.chat.id, loading_message.message_id)
+    finally:
+        try:
+            bot.delete_message(loading_message.chat.id, loading_message.message_id)
+        except Exception as e:
+            logging.warning(f"Failed to delete loading message: {e}")
 
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "delivery_check", "deliveries_last_3_days"])
 def handle_callback_query(call):
@@ -523,17 +594,19 @@ def handle_callback_query(call):
     
     try:
         if call.data == "products_in_stock":
-            products = get_products_from_baselinker()
-            if products:
-                response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
+            products_details = get_all_products_details()
+            products_stock = get_stock_from_specific_warehouse()
+            if products_details and products_stock:
+                response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_details, products_stock, in_stock_only=True)
             else:
                 response_message = "Не удалось получить список товаров."
             send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
         
         elif call.data == "low_stock":
-            products = get_products_from_baselinker()
-            if products:
-                response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
+            products_details = get_all_products_details()
+            products_stock = get_stock_from_specific_warehouse()
+            if products_details and products_stock:
+                response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_details, products_stock, threshold=STOCK_THRESHOLD)
             else:
                 response_message = "Не удалось получить список товаров."
             send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
@@ -551,7 +624,10 @@ def handle_callback_query(call):
             send_long_message(call.message.chat.id, report, 'Markdown', reply_markup=create_go_back_markup(), topic_id=DELIVERY_TOPIC_ID)
             
     finally:
-        bot.delete_message(loading_message.chat.id, loading_message.message_id)
+        try:
+            bot.delete_message(loading_message.chat.id, loading_message.message_id)
+        except Exception as e:
+            logging.warning(f"Failed to delete loading message: {e}")
 
 
 @bot.message_handler(commands=['exclude_sku'])
