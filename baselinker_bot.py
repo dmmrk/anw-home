@@ -4,10 +4,21 @@ import os
 import telebot
 import threading
 import time
+import logging
 from dotenv import load_dotenv
 
 # Загрузка переменных окружения из .env файла
 load_dotenv()
+
+# --- НАСТРОЙКА ЛОГИРОВАНИЯ ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("bot_log.log"),
+        logging.StreamHandler()
+    ]
+)
 
 # --- НАСТРОЙКИ ---
 BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
@@ -17,7 +28,7 @@ DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
 if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID]):
-    print("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
+    logging.error("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
 INVENTORY_ID = "35062"
@@ -60,11 +71,15 @@ def call_baselinker_api(method, parameters=None):
     }
 
     try:
+        logging.info(f"Calling Baselinker API method: {method}")
         response = requests.post("https://api.baselinker.com/connector.php", headers=headers, data=payload)
         response.raise_for_status()
-        return response.json()
+        json_response = response.json()
+        logging.info(f"API response for {method}: status={json_response.get('status')}")
+        return json_response
     except requests.exceptions.RequestException as e:
         error_message = f"🚨 *Ошибка API Baselinker ({method}):* Не удалось выполнить запрос. Подробности: `{e}`"
+        logging.error(f"API request failed for {method}: {e}")
         if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
             bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
         else:
@@ -103,9 +118,12 @@ def create_excluded_list_markup():
 
 def get_products_from_baselinker():
     """Получает полный список товаров из Baselinker."""
+    logging.info("Starting to fetch products from Baselinker.")
     response = call_baselinker_api("getInventoryProductsList", {"inventory_id": INVENTORY_ID})
     if response and response.get("status") == "SUCCESS":
+        logging.info("Successfully fetched products.")
         return response.get("products", {})
+    logging.error("Failed to fetch products.")
     return None
 
 def get_formatted_products(products, threshold=None, in_stock_only=False):
@@ -164,29 +182,35 @@ def get_formatted_excluded_skus():
 def get_delivery_data(days=14):
     """
     Получает данные о посылках для всех заказов за последние N дней.
+    Новая логика: сначала получаем заказы, потом для каждого заказа
+    отдельным запросом получаем детали посылки.
     """
+    logging.info(f"Fetching orders for the last {days} days...")
     date_from = int(time.time()) - (86400 * days)
     parameters = {
         "date_from": date_from,
-        "get_unconfirmed_orders": True,
-        "get_packages": True
+        "get_unconfirmed_orders": True
     }
+    # Первый запрос: получаем все заказы за период
     response = call_baselinker_api('getOrders', parameters)
     
     if not response or response.get('status') != 'SUCCESS':
+        logging.error("Failed to fetch orders.")
         return None
 
     orders_with_packages = []
-    for order in response.get('orders', []):
+    orders = response.get('orders', [])
+    logging.info(f"Found {len(orders)} orders. Now fetching package data for each order.")
+    
+    for order in orders:
         order_id = order.get('order_id')
         delivery_date = order.get('date_add')
         
-        # Получаем данные о посылках для каждого заказа
+        # Второй запрос: получаем детали посылок для каждого заказа
         packages_response = call_baselinker_api('getOrderPackages', {"order_id": order_id})
         
         if packages_response and packages_response.get('status') == 'SUCCESS':
             for package in packages_response.get('packages', []):
-                # Проверяем, что номер отслеживания существует
                 if package.get('courier_package_nr'):
                     orders_with_packages.append({
                         'order_id': order_id,
@@ -195,40 +219,36 @@ def get_delivery_data(days=14):
                         'courier_code': package.get('courier_code'),
                         'tracking_status': package.get('tracking_status')
                     })
+        else:
+            logging.warning(f"No packages or an error found for order #{order_id}")
 
+    logging.info(f"Found {len(orders_with_packages)} deliveries in total.")
     return orders_with_packages
 
 def check_delivery_issues(days):
     """Основная функция для проверки статусов доставки и отправки отчета."""
-    print(f"[{time.ctime()}] Starting scheduled delivery check.")
+    logging.info(f"[{time.ctime()}] Starting scheduled delivery check for {days} days.")
     
+    # Теперь deliveries уже содержит актуальный статус и трек-номер
     deliveries = get_delivery_data(days=days)
     if deliveries is None:
+        logging.error("Failed to retrieve delivery data.")
         return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
     if not deliveries:
+        logging.info(f"No deliveries found for the last {days} days.")
         return f"📦 За последние {days} дней нет доставок."
 
+    logging.info(f"Found {len(deliveries)} deliveries to check for issues.")
     issue_deliveries = []
     
-    # Стандартизированные коды статусов Baselinker
     delivered_codes = {5}
     problem_codes = {3, 6, 9, 10, 12}
     
-    # Словарное описание статусов для удобного отображения в отчете
     status_descriptions_map = {
-        0: 'Неизвестно',
-        1: 'Курьерская этикетка создана',
-        2: 'Отправлено',
-        3: 'Не доставлено',
-        4: 'Отправлено для доставки',
-        5: 'Доставлено',
-        6: 'Возврат',
-        7: 'Aviso',
-        8: 'Ожидание в пункте',
-        9: 'Потеряно',
-        10: 'Отменено',
-        11: 'В пути',
-        12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
+        0: 'Неизвестно', 1: 'Курьерская этикетка создана', 2: 'Отправлено',
+        3: 'Не доставлено', 4: 'Отправлено для доставки', 5: 'Доставлено',
+        6: 'Возврат', 7: 'Aviso', 8: 'Ожидание в пункте', 9: 'Потеряно',
+        10: 'Отменено', 11: 'В пути', 12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
         13: 'Передано за границу',
     }
     
@@ -237,20 +257,18 @@ def check_delivery_issues(days):
         delivery_date = item.get('delivery_date')
 
         if delivery_date is None:
+            logging.debug(f"Skipping delivery {item['tracking_nr']} due to missing date_add.")
             continue
 
-        # 1. Проверяем, доставлена ли посылка. Если да, пропускаем.
         if status_code in delivered_codes:
             continue
 
-        # 2. Проверяем наличие проблем (неудачная доставка, возврат, потеря)
         is_problem_status = status_code in problem_codes
-        
-        # 3. Проверяем задержку (более 3 дней)
         delivery_delay = (time.time() - delivery_date) > (86400 * 3)
 
         if is_problem_status or delivery_delay:
             status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
+            logging.info(f"Found issue with order #{item['order_id']}. Status: {status_text}, Delay: {delivery_delay}")
             
             issue_deliveries.append({
                 'order_id': item['order_id'],
@@ -268,35 +286,30 @@ def check_delivery_issues(days):
             report += f"❌ *Заказ #{item['order_id']}* (Трекинг: `{item['tracking_nr']}`){delay_text}\n"
             report += f"  Курьер: {item['courier']}\n"
             report += f"  Статус: {item['status_text']} (Код: {item['status_code']})\n\n"
+        logging.info(f"Report on problematic deliveries created. Found {len(issue_deliveries)} issues.")
         return report
     else:
+        logging.info("All deliveries are in normal status.")
         return f"✅ *Все доставки за последние {days} дней в норме.*"
 
 def get_delivery_list(days):
     """
     Получает полный список доставок за N дней с их статусами.
     """
+    logging.info(f"Generating full delivery list for {days} days.")
     deliveries = get_delivery_data(days=days)
     if deliveries is None:
+        logging.error("Failed to retrieve delivery data for list.")
         return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
     if not deliveries:
+        logging.info(f"No deliveries found for the last {days} days.")
         return f"📦 За последние {days} дней нет доставок."
     
-    # Словарное описание статусов для удобного отображения в отчете
     status_descriptions_map = {
-        0: 'Неизвестно',
-        1: 'Курьерская этикетка создана',
-        2: 'Отправлено',
-        3: 'Не доставлено',
-        4: 'Отправлено для доставки',
-        5: 'Доставлено',
-        6: 'Возврат',
-        7: 'Aviso',
-        8: 'Ожидание в пункте',
-        9: 'Потеряно',
-        10: 'Отменено',
-        11: 'В пути',
-        12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
+        0: 'Неизвестно', 1: 'Курьерская этикетка создана', 2: 'Отправлено',
+        3: 'Не доставлено', 4: 'Отправлено для доставки', 5: 'Доставлено',
+        6: 'Возврат', 7: 'Aviso', 8: 'Ожидание в пункте', 9: 'Потеряно',
+        10: 'Отменено', 11: 'В пути', 12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
         13: 'Передано за границу',
     }
     
@@ -314,6 +327,7 @@ def get_delivery_list(days):
         })
     
     if not report_lines:
+        logging.info("No deliveries with tracking information found.")
         return f"📦 За последние {days} дней нет доставок."
 
     report = f"📦 *Список доставок за последние {days} дней:*\n\n"
@@ -322,7 +336,8 @@ def get_delivery_list(days):
         report += f"  Курьер: {item['courier']}\n"
         report += f"  Трекинг: `{item['tracking_nr']}`\n"
         report += f"  Статус: {item['status']}\n\n"
-
+    
+    logging.info(f"Full delivery list report created. Found {len(report_lines)} deliveries.")
     return report
 
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
@@ -330,7 +345,7 @@ def scheduled_stock_checker():
     """Периодическая проверка остатков на складе и отправка отчета."""
     notified_products = set()
     while True:
-        print(f"[{time.ctime()}] Starting scheduled stock check.")
+        logging.info(f"[{time.ctime()}] Starting scheduled stock check.")
         products = get_products_from_baselinker()
         if products:
             low_stock_items = {
@@ -351,11 +366,12 @@ def scheduled_stock_checker():
                 try:
                     bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
                     notified_products = low_stock_items
+                    logging.info(f"Sent notification about {len(new_low_stock)} new low-stock items.")
                 except Exception as e:
-                    print(f"Failed to send Telegram message in scheduled check: {e}")
+                    logging.error(f"Failed to send Telegram message in scheduled check: {e}")
             else:
-                print("No new low-stock items found.")
-        print(f"[{time.ctime()}] Stock check finished. Next check in {CHECK_INTERVAL_STOCK} seconds.")
+                logging.info("No new low-stock items found.")
+        logging.info(f"Stock check finished. Next check in {CHECK_INTERVAL_STOCK} seconds.")
         time.sleep(CHECK_INTERVAL_STOCK)
 
 def scheduled_delivery_checker():
@@ -363,7 +379,7 @@ def scheduled_delivery_checker():
     while True:
         report = check_delivery_issues(14)
         bot.send_message(TELEGRAM_CHAT_ID, report, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
-        print(f"[{time.ctime()}] Delivery check finished. Next check in {CHECK_INTERVAL_DELIVERY} seconds.")
+        logging.info(f"Delivery check finished. Next check in {CHECK_INTERVAL_DELIVERY} seconds.")
         time.sleep(CHECK_INTERVAL_DELIVERY)
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
@@ -385,7 +401,7 @@ def send_welcome(message):
             message_thread_id=topic_id_to_send
         )
     except Exception as e:
-        print(f"Failed to send message: {e}")
+        logging.error(f"Failed to send welcome message: {e}")
 
 @bot.message_handler(commands=['in_stock'])
 def handle_in_stock(message):
@@ -497,10 +513,11 @@ def set_bot_commands(message):
     try:
         bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
     except Exception as e:
-        print(f"Failed to set bot commands: {e}")
+        logging.error(f"Failed to set bot commands: {e}")
 
 # --- ТОЧКА ВХОДА В ПРОГРАММУ ---
 if __name__ == '__main__':
+    logging.info("Bot is starting up.")
     stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
     stock_checker_thread.daemon = True
     stock_checker_thread.start()
@@ -509,5 +526,5 @@ if __name__ == '__main__':
     delivery_checker_thread.daemon = True
     delivery_checker_thread.start()
 
-    print("Bot started and is now listening for commands. Scheduled checkers are also running.")
+    logging.info("Scheduled checkers are running. Bot polling started.")
     bot.polling(none_stop=True)
