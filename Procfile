@@ -1,0 +1,1 @@
+worker: python baselinker_bot.py
