@@ -13,7 +13,6 @@ load_dotenv()
 BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
-# Важно: TELEGRAM_TOPIC_ID не используется, используем DELIVERY_TOPIC_ID и STOCK_TOPIC_ID
 DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
@@ -70,7 +69,7 @@ def call_baselinker_api(method, parameters=None):
         return None
 
 def create_main_menu_markup():
-    """Создает главную инлайн-клавиатуру."""
+    """Создает главную инлайн-клавиатуру с удобным расположением кнопок."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.row(
         telebot.types.InlineKeyboardButton("📦 Проверка доставок", callback_data="delivery_check"),
@@ -156,7 +155,6 @@ def get_formatted_excluded_skus():
     
     message += "\nЧтобы добавить или удалить SKU, нажмите на кнопку ниже или используйте команды:\n"
     return message
-
 
 # --- ЛОГИКА ДЛЯ ДОСТАВОК ---
 
@@ -258,7 +256,7 @@ def check_delivery_issues(days):
         if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
             status_text = status_descriptions[courier_code][str(status_code)]
 
-        # Коды ошибок, которые мы считаем проблемными (взяты из документации Baselinker)
+        # Коды ошибок, которые мы считаем проблемными
         problem_codes = [40, 50, 60] 
         if status_code in problem_codes or delivery_delay:
             issue_deliveries.append({
@@ -329,7 +327,6 @@ def get_delivery_list(days):
 
     return report
 
-
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_stock_checker():
     """Периодическая проверка остатков на складе и отправка отчета."""
@@ -370,7 +367,6 @@ def scheduled_delivery_checker():
         bot.send_message(TELEGRAM_CHAT_ID, report, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
         print(f"[{time.ctime()}] Delivery check finished. Next check in {CHECK_INTERVAL_DELIVERY} seconds.")
         time.sleep(CHECK_INTERVAL_DELIVERY)
-
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
 @bot.message_handler(commands=['start', 'help'])
@@ -457,7 +453,6 @@ def handle_callback_query(call):
         report = get_delivery_list(3)
         bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
 
-
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
     try:
@@ -508,7 +503,6 @@ def set_bot_commands(message):
 
 # --- ТОЧКА ВХОДА В ПРОГРАММУ ---
 if __name__ == '__main__':
-    # Запуск фоновых задач в отдельных потоках
     stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
     stock_checker_thread.daemon = True
     stock_checker_thread.start()
