@@ -189,13 +189,16 @@ def handle_excluded_skus_command(message):
 
 @bot.message_handler(commands=['check_delivery'])
 def handle_check_delivery(message):
+    target_chat_id = message.chat.id
+    target_topic_id = message.message_thread_id
+    
     bot.send_message(
-        message.chat.id,
+        target_chat_id,
         "⏱️ Запускаю проверку статусов доставки...",
-        message_thread_id=DELIVERY_TOPIC_ID
+        message_thread_id=target_topic_id
     )
     notified_orders = set()
-    check_delivery_issues(notified_orders, send_full_report=True)
+    check_delivery_issues(notified_orders, target_chat_id, target_topic_id, send_full_report=True)
     
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
@@ -317,7 +320,7 @@ def scheduled_stock_checker():
         
         time.sleep(CHECK_INTERVAL)
 
-def check_delivery_issues(notified_orders, send_full_report=False):
+def check_delivery_issues(notified_orders, chat_id, topic_id, send_full_report=False):
     api_url = "https://api.baselinker.com/connector.php"
     headers = {'X-BLToken': BASELINKER_API_TOKEN}
     payload = {
@@ -362,8 +365,6 @@ def check_delivery_issues(notified_orders, send_full_report=False):
                 if (now - latest_update) > delay_threshold and order_id not in notified_orders:
                     problem_orders.append({'order_id': order_id, 'type': 'delay'})
                     notified_orders.add(order_id)
-
-        target_topic_id = DELIVERY_TOPIC_ID if DELIVERY_TOPIC_ID else TELEGRAM_TOPIC_ID
         
         if problem_orders:
             message = "⚠️ **Обнаружены проблемы с доставкой!** ⚠️\n\n"
@@ -374,19 +375,19 @@ def check_delivery_issues(notified_orders, send_full_report=False):
                     message += f"Заказ: `{p['order_id']}` - Статус: **Задержка (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)**\n"
             
             bot.send_message(
-                TELEGRAM_CHAT_ID,
+                chat_id,
                 message,
                 parse_mode='Markdown',
                 reply_markup=create_go_back_markup(),
-                message_thread_id=target_topic_id
+                message_thread_id=topic_id
             )
         elif send_full_report:
             bot.send_message(
-                TELEGRAM_CHAT_ID,
+                chat_id,
                 "✅ **Проблем с доставкой не найдено.**",
                 parse_mode='Markdown',
                 reply_markup=create_go_back_markup(),
-                message_thread_id=target_topic_id
+                message_thread_id=topic_id
             )
     except requests.exceptions.RequestException as e:
         print(f"Network Error during delivery check: {e}")
@@ -400,7 +401,8 @@ def scheduled_delivery_checker():
     notified_orders = set()
     while True:
         print(f"[{time.ctime()}] Starting scheduled delivery check.")
-        check_delivery_issues(notified_orders)
+        if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
+            check_delivery_issues(notified_orders, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID)
         time.sleep(DELIVERY_CHECK_INTERVAL)
 
 def set_bot_commands(message):
