@@ -97,13 +97,13 @@ def get_formatted_excluded_skus():
     message = "Товары в списке исключений:\n"
     for sku in sorted(list(excluded_skus)):
         message += f"- `{sku}`\n"
+    message += "\nЧтобы добавить или удалить SKU, используйте команды:\n"
+    message += "`/exclude_sku <название_SKU>`\n"
+    message += "`/include_sku <название_SKU>`"
     return message
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
-@bot.message_handler(commands=['start', 'help'])
-def send_welcome(message):
-    set_bot_commands(message)
-    
+def send_buttons_message(chat_id, topic_id):
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(
         telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
@@ -111,14 +111,18 @@ def send_welcome(message):
     )
     markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
     
-    welcome_message = bot.send_message(
-        message.chat.id, 
+    message_text = (
         "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
-        "Выберите одну из опций ниже:", 
-        reply_markup=markup,
-        message_thread_id=TELEGRAM_TOPIC_ID
+        "Выберите одну из опций ниже:"
     )
-
+    
+    welcome_message = bot.send_message(
+        chat_id,
+        message_text,
+        reply_markup=markup,
+        message_thread_id=topic_id
+    )
+    
     try:
         bot.pin_chat_message(
             welcome_message.chat.id, 
@@ -128,24 +132,48 @@ def send_welcome(message):
     except Exception as e:
         print(f"Failed to pin message: {e}")
 
+
+@bot.message_handler(commands=['start'])
+def handle_start(message):
+    set_bot_commands(message)
+    send_buttons_message(message.chat.id, TELEGRAM_TOPIC_ID)
+
+@bot.message_handler(commands=['in_stock'])
+def handle_in_stock(message):
+    products = get_products_from_baselinker()
+    if products:
+        response_message = get_formatted_products(products, in_stock_only=True)
+    else:
+        response_message = "Не удалось получить список товаров."
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
+
+@bot.message_handler(commands=['low_stock'])
+def handle_low_stock(message):
+    products = get_products_from_baselinker()
+    if products:
+        response_message = get_formatted_products(products, threshold=STOCK_THRESHOLD)
+    else:
+        response_message = "Не удалось получить список товаров."
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
+
+@bot.message_handler(commands=['excluded'])
+def handle_excluded_skus_command(message):
+    response_message = get_formatted_excluded_skus()
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
+
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus"])
 def handle_callback_query(call):
-    # ИСПРАВЛЕНО: Убран message_thread_id, т.к. edit_message_text его не поддерживает.
-    bot.edit_message_text(
-        "⏱ Загружаю...",
-        call.message.chat.id,
-        call.message.message_id
-    )
+    bot.delete_message(call.message.chat.id, call.message.message_id)
+
+    products = get_products_from_baselinker()
     
     if call.data == "products_in_stock":
-        products = get_products_from_baselinker()
         if products:
             response_message = get_formatted_products(products, in_stock_only=True)
         else:
             response_message = "Не удалось получить список товаров."
     
     elif call.data == "low_stock":
-        products = get_products_from_baselinker()
         if products:
             response_message = get_formatted_products(products, threshold=STOCK_THRESHOLD)
         else:
@@ -196,7 +224,10 @@ def handle_get_id(message):
 # --- ФУНКЦИЯ ДЛЯ УСТАНОВКИ КОМАНД ---
 def set_bot_commands(message):
     commands = [
-        telebot.types.BotCommand("/start", "Приветственное сообщение и кнопки"),
+        telebot.types.BotCommand("/start", "Показать кнопки с командами"),
+        telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
+        telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
+        telebot.types.BotCommand("/excluded", "Показать список исключений"),
         telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
         telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
         telebot.types.BotCommand("/get_id", "Получить ID топика"),
