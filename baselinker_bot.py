@@ -130,11 +130,11 @@ def send_welcome(message):
 
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus"])
 def handle_callback_query(call):
+    # ИСПРАВЛЕНО: Убран message_thread_id, т.к. edit_message_text его не поддерживает.
     bot.edit_message_text(
         "⏱ Загружаю...",
         call.message.chat.id,
-        call.message.message_id,
-        message_thread_id=TELEGRAM_TOPIC_ID
+        call.message.message_id
     )
     
     if call.data == "products_in_stock":
@@ -201,7 +201,10 @@ def set_bot_commands(message):
         telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
         telebot.types.BotCommand("/get_id", "Получить ID топика"),
     ]
-    bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
+    try:
+        bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
+    except Exception as e:
+        print(f"Failed to set bot commands: {e}")
 
 # --- ФУНКЦИЯ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_checker():
