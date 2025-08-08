@@ -131,7 +131,7 @@ def send_welcome(message):
     set_bot_commands(message)
     
     message_text = (
-        "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
+        "Кукусики\n\n"
         "Выберите одну из опций ниже:"
     )
     
@@ -311,3 +311,4 @@ if __name__ == '__main__':
     
     print("Bot started and is now listening for commands. Scheduled checker is also running.")
     bot.polling(none_stop=True)
+    
