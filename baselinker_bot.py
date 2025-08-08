@@ -65,7 +65,6 @@ def call_baselinker_api(method, parameters=None):
         return response.json()
     except requests.exceptions.RequestException as e:
         error_message = f"🚨 *Ошибка API Baselinker ({method}):* Не удалось выполнить запрос. Подробности: `{e}`"
-        # Отправка сообщения об ошибке в Telegram, если чат-ID доступен
         if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
             bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
         else:
@@ -162,9 +161,9 @@ def get_formatted_excluded_skus():
 
 # --- ЛОГИКА ДЛЯ ДОСТАВОК ---
 
-def get_delivery_tracking_numbers(days=14):
+def get_delivery_data(days=14):
     """
-    Получает номера отслеживания для всех заказов за последние N дней.
+    Получает данные о посылках для всех заказов за последние N дней.
     """
     date_from = int(time.time()) - (86400 * days)
     parameters = {
@@ -177,57 +176,37 @@ def get_delivery_tracking_numbers(days=14):
     if not response or response.get('status') != 'SUCCESS':
         return None
 
-    tracking_data = {}
+    orders_with_packages = []
     for order in response.get('orders', []):
         order_id = order.get('order_id')
-        tracking_nr = None
-        courier_module = None
         delivery_date = order.get('date_add')
-
-        packages = order.get('packages', [])
-        if packages:
-            for package in packages:
-                if package.get('package_number'):
-                    tracking_nr = package.get('package_number')
-                    courier_module = package.get('courier_code')
-                    break
         
-        if not tracking_nr and order.get('delivery_package_nr'):
-            tracking_nr = order.get('delivery_package_nr')
-            courier_module = order.get('delivery_package_module')
+        # Получаем данные о посылках для каждого заказа
+        packages_response = call_baselinker_api('getOrderPackages', {"order_id": order_id})
+        
+        if packages_response and packages_response.get('status') == 'SUCCESS':
+            for package in packages_response.get('packages', []):
+                # Проверяем, что номер отслеживания существует
+                if package.get('courier_package_nr'):
+                    orders_with_packages.append({
+                        'order_id': order_id,
+                        'delivery_date': delivery_date,
+                        'tracking_nr': package.get('courier_package_nr'),
+                        'courier_code': package.get('courier_code'),
+                        'tracking_status': package.get('tracking_status')
+                    })
 
-        if tracking_nr and courier_module:
-            tracking_data[tracking_nr] = {
-                'order_id': order_id,
-                'courier_code': courier_module,
-                'delivery_date': delivery_date
-            }
-    return tracking_data
-
-def get_tracking_status_history_batch(tracking_numbers):
-    """Получает историю статусов для списка номеров отслеживания."""
-    if not tracking_numbers:
-        return {}
-    
-    parameters = {"package_numbers": list(tracking_numbers.keys())}
-    response = call_baselinker_api('getCourierPackagesStatusHistory', parameters)
-    if response and response.get('status') == 'SUCCESS':
-        return response.get('packages_history', {})
-    return {}
+    return orders_with_packages
 
 def check_delivery_issues(days):
     """Основная функция для проверки статусов доставки и отправки отчета."""
     print(f"[{time.ctime()}] Starting scheduled delivery check.")
     
-    tracking_data = get_delivery_tracking_numbers(days=days)
-    if tracking_data is None:
+    deliveries = get_delivery_data(days=days)
+    if deliveries is None:
         return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
-    if not tracking_data:
+    if not deliveries:
         return f"📦 За последние {days} дней нет доставок."
-
-    status_histories = get_tracking_status_history_batch(tracking_data)
-    if not status_histories:
-        return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
 
     issue_deliveries = []
     
@@ -253,13 +232,9 @@ def check_delivery_issues(days):
         13: 'Передано за границу',
     }
     
-    for tracking_nr, history in status_histories.items():
-        if not history:
-            continue
-        
-        last_status = history[-1]
-        status_code = last_status.get('tracking_status')
-        delivery_date = tracking_data.get(tracking_nr, {}).get('delivery_date')
+    for item in deliveries:
+        status_code = int(item.get('tracking_status', 0))
+        delivery_date = item.get('delivery_date')
 
         if delivery_date is None:
             continue
@@ -275,13 +250,12 @@ def check_delivery_issues(days):
         delivery_delay = (time.time() - delivery_date) > (86400 * 3)
 
         if is_problem_status or delivery_delay:
-            courier_code = tracking_data[tracking_nr]['courier_code']
             status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
             
             issue_deliveries.append({
-                'order_id': tracking_data[tracking_nr]['order_id'],
-                'tracking_nr': tracking_nr,
-                'courier': courier_code,
+                'order_id': item['order_id'],
+                'tracking_nr': item['tracking_nr'],
+                'courier': item['courier_code'],
                 'status_text': status_text,
                 'status_code': status_code,
                 'delay': delivery_delay
@@ -302,15 +276,11 @@ def get_delivery_list(days):
     """
     Получает полный список доставок за N дней с их статусами.
     """
-    tracking_data = get_delivery_tracking_numbers(days=days)
-    if tracking_data is None:
+    deliveries = get_delivery_data(days=days)
+    if deliveries is None:
         return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
-    if not tracking_data:
+    if not deliveries:
         return f"📦 За последние {days} дней нет доставок."
-
-    status_histories = get_tracking_status_history_batch(tracking_data)
-    if not status_histories:
-        return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
     
     # Словарное описание статусов для удобного отображения в отчете
     status_descriptions_map = {
@@ -332,21 +302,16 @@ def get_delivery_list(days):
     
     report_lines = []
     
-    for tracking_nr, history in status_histories.items():
-        last_status_text = "Статус неизвестен"
-        if history:
-            last_status = history[-1]
-            status_code = last_status.get('tracking_status')
-            last_status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
+    for item in deliveries:
+        status_code = int(item.get('tracking_status', 0))
+        status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
         
-        details = tracking_data.get(tracking_nr, {})
-        if details:
-            report_lines.append({
-                'order_id': details['order_id'],
-                'courier': details['courier_code'],
-                'tracking_nr': tracking_nr,
-                'status': last_status_text
-            })
+        report_lines.append({
+            'order_id': item['order_id'],
+            'courier': item['courier_code'],
+            'tracking_nr': item['tracking_nr'],
+            'status': status_text
+        })
     
     if not report_lines:
         return f"📦 За последние {days} дней нет доставок."
