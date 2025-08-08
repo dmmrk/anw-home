@@ -76,6 +76,8 @@ def create_main_menu_markup():
         telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
     )
     markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
+    markup.add(telebot.types.InlineKeyboardButton("Проверка доставок", callback_data="delivery_check"))
+    markup.add(telebot.types.InlineKeyboardButton("Доставки за 3 дня", callback_data="deliveries_last_3_days"))
     return markup
 
 def create_go_back_markup():
@@ -151,7 +153,7 @@ def get_formatted_excluded_skus():
     return message
 
 
-# --- НОВАЯ ЛОГИКА ДЛЯ ДОСТАВОК ---
+# --- ЛОГИКА ДЛЯ ДОСТАВОК ---
 
 def get_delivery_tracking_numbers(days=14):
     """
@@ -215,19 +217,17 @@ def get_tracking_statuses_descriptions():
         return response.get('statuses', {})
     return {}
 
-def check_delivery_issues():
+def check_delivery_issues(days):
     """Основная функция для проверки статусов доставки и отправки отчета."""
     print(f"[{time.ctime()}] Starting scheduled delivery check.")
     
-    tracking_data = get_delivery_tracking_numbers(days=14)
+    tracking_data = get_delivery_tracking_numbers(days=days)
     if not tracking_data:
-        bot.send_message(TELEGRAM_CHAT_ID, "📦 За последние 14 дней нет доставок.", message_thread_id=DELIVERY_TOPIC_ID)
-        return
+        return f"📦 За последние {days} дней нет доставок."
 
     status_histories = get_tracking_status_history(tracking_data)
     if not status_histories:
-        bot.send_message(TELEGRAM_CHAT_ID, "🚨 *Ошибка:* Не удалось получить историю статусов доставки.", parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
-        return
+        return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
 
     status_descriptions = get_tracking_statuses_descriptions()
 
@@ -257,15 +257,14 @@ def check_delivery_issues():
             })
 
     if issue_deliveries:
-        report = "📦 *Отчет о проблемных доставках:*\n\n"
+        report = f"📦 *Отчет о проблемных доставках за {days} дней:*\n\n"
         for item in issue_deliveries:
             report += f"❌ *Заказ #{item['order_id']}* (Трекинг: `{item['tracking_nr']}`)\n"
             report += f"  Курьер: {item['courier']}\n"
             report += f"  Статус: {item['status_text']} (Код: {item['status_code']})\n\n"
-        bot.send_message(TELEGRAM_CHAT_ID, report, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+        return report
     else:
-        bot.send_message(TELEGRAM_CHAT_ID, "✅ *Все доставки за последние 14 дней в норме.*", parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
-    print(f"[{time.ctime()}] Delivery check finished.")
+        return f"✅ *Все доставки за последние {days} дней в норме.*"
 
 
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
@@ -304,7 +303,8 @@ def scheduled_stock_checker():
 def scheduled_delivery_checker():
     """Периодическая проверка статусов доставки."""
     while True:
-        check_delivery_issues()
+        report = check_delivery_issues(14)
+        bot.send_message(TELEGRAM_CHAT_ID, report, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
         print(f"[{time.ctime()}] Delivery check finished. Next check in {CHECK_INTERVAL_DELIVERY} seconds.")
         time.sleep(CHECK_INTERVAL_DELIVERY)
 
@@ -357,7 +357,7 @@ def handle_excluded_skus_command(message):
     response_message = get_formatted_excluded_skus()
     bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=STOCK_TOPIC_ID)
 
-@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "delivery_check", "deliveries_last_3_days"])
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
@@ -389,6 +389,15 @@ def handle_callback_query(call):
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
         bot.edit_message_text(response_message, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_excluded_list_markup())
+    
+    elif call.data == "delivery_check":
+        report = check_delivery_issues(14)
+        bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
+
+    elif call.data == "deliveries_last_3_days":
+        report = check_delivery_issues(3)
+        bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
+
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
@@ -450,4 +459,3 @@ if __name__ == '__main__':
 
     print("Bot started and is now listening for commands. Scheduled checkers are also running.")
     bot.polling(none_stop=True)
-    
