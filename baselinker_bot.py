@@ -54,9 +54,12 @@ def create_main_menu_markup():
     )
     markup.add(
         telebot.types.InlineKeyboardButton("Проверить доставки", callback_data="check_delivery_callback"),
-        telebot.types.InlineKeyboardButton("Поиск по SKU", switch_inline_query_current_chat='/check_sku ')
+        telebot.types.InlineKeyboardButton("Доставки за 7 дней", callback_data="last_7_days_deliveries")
     )
-    markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
+    markup.add(
+        telebot.types.InlineKeyboardButton("Поиск по SKU", switch_inline_query_current_chat='/check_sku '),
+        telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus")
+    )
     return markup
 
 def create_go_back_markup():
@@ -203,8 +206,40 @@ def handle_check_delivery(message):
     courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
     
     check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, loading_message.message_id, send_full_report=True)
+
+@bot.message_handler(commands=['deliveries_7_days'])
+def handle_deliveries_7_days(message):
+    target_chat_id = message.chat.id
+    target_topic_id = message.message_thread_id
+
+    loading_message = bot.send_message(
+        target_chat_id,
+        "⏱️ Загружаю список доставок за последние 7 дней...",
+        message_thread_id=target_topic_id
+    )
+
+    courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
     
-@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback"])
+    deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
+    
+    if deliveries:
+        message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
+        for delivery in deliveries:
+            message_text += f"Заказ: `{delivery['order_id']}`\n"
+            message_text += f"Статус: `{delivery['status_name']}`\n"
+            message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
+    else:
+        message_text = "Не удалось получить данные о доставках за последние 7 дней."
+    
+    bot.edit_message_text(
+        message_text,
+        loading_message.chat.id,
+        loading_message.message_id,
+        parse_mode='Markdown',
+        reply_markup=create_go_back_markup()
+    )
+    
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback", "last_7_days_deliveries"])
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
@@ -259,6 +294,32 @@ def handle_callback_query(call):
         notified_orders = set()
         courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
         check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, loading_message.message_id, send_full_report=True)
+
+    elif call.data == "last_7_days_deliveries":
+        bot.edit_message_text(
+            "⏱️ Загружаю список доставок за последние 7 дней...",
+            loading_message.chat.id,
+            loading_message.message_id,
+        )
+        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+        deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
+        
+        if deliveries:
+            message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
+            for delivery in deliveries:
+                message_text += f"Заказ: `{delivery['order_id']}`\n"
+                message_text += f"Статус: `{delivery['status_name']}`\n"
+                message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
+        else:
+            message_text = "Не удалось получить данные о доставках за последние 7 дней."
+        
+        bot.edit_message_text(
+            message_text,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown',
+            reply_markup=create_go_back_markup()
+        )
 
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
@@ -355,6 +416,54 @@ def get_courier_tracking_statuses_from_baselinker():
         print(f"Failed to get courier tracking statuses: {e}")
         return {}
 
+def get_all_deliveries_for_last_n_days(days, courier_tracking_statuses):
+    api_url = "https://api.baselinker.com/connector.php"
+    headers = {'X-BLToken': BASELINKER_API_TOKEN}
+    payload = {
+        "method": "getOrders",
+        "parameters": json.dumps({
+            "date_from": int(time.time()) - (86400 * days),
+            "get_unconfirmed_orders": True,
+            "get_packages": True
+        })
+    }
+    
+    deliveries_list = []
+    
+    try:
+        response = requests.post(api_url, headers=headers, data=payload)
+        response.raise_for_status()
+        orders_data = response.json()
+        
+        if orders_data.get("status") != "SUCCESS":
+            return []
+            
+        for order in orders_data.get("orders", []):
+            order_id = order.get('order_id')
+            
+            packages = order.get('packages', [])
+            for package in packages:
+                tracking_status_id = package.get('tracking_status')
+                courier_code = package.get('courier_code')
+                
+                status_name = "Неизвестный статус"
+                if courier_code in courier_tracking_statuses and str(tracking_status_id) in courier_tracking_statuses[courier_code]:
+                    status_name = courier_tracking_statuses[courier_code][str(tracking_status_id)].get('name', 'Неизвестный статус')
+                
+                latest_update_timestamp = package.get('last_tracking_update_date', 0)
+                latest_update = datetime.fromtimestamp(latest_update_timestamp).strftime('%Y-%m-%d %H:%M:%S')
+                
+                deliveries_list.append({
+                    'order_id': order_id, 
+                    'status_name': status_name, 
+                    'last_update': latest_update
+                })
+        
+        return deliveries_list
+    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+        print(f"Failed to get deliveries for the last {days} days: {e}")
+        return []
+
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_stock_checker():
     notified_products = set()
@@ -428,7 +537,6 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                 
                 latest_update_timestamp = package.get('last_tracking_update_date', 0)
                 
-                # Check for delays only if a tracking update exists
                 is_delayed = False
                 if latest_update_timestamp:
                     latest_update = datetime.fromtimestamp(latest_update_timestamp)
@@ -452,7 +560,6 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                     message += f"❗ **Задержка** (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)\n"
                 message += "\n"
             
-            # Send new message if no message_id is provided (e.g., scheduled check)
             if message_id is None:
                 bot.send_message(
                     chat_id,
@@ -461,7 +568,6 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                     reply_markup=create_go_back_markup(),
                     message_thread_id=topic_id
                 )
-            # Edit existing message if message_id is provided (e.g., manual check)
             else:
                 bot.edit_message_text(
                     message,
@@ -510,6 +616,7 @@ def set_bot_commands(message):
         telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
         telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
         telebot.types.BotCommand("/check_delivery", "Проверить задержки и ошибки доставки"),
+        telebot.types.BotCommand("/deliveries_7_days", "Показать все доставки за 7 дней"),
         telebot.types.BotCommand("/check_sku", "Проверить остаток товара по SKU"),
         telebot.types.BotCommand("/excluded", "Показать список исключений"),
         telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
