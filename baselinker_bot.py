@@ -23,9 +23,6 @@ CHECK_INTERVAL = 3600 # 1 час для проверки остатков
 DELIVERY_CHECK_INTERVAL = 3600 # 1 час для проверки доставки
 DELIVERY_DELAY_DAYS = 3 # Количество дней без обновления, которое считается задержкой
 
-# ID статусов доставки, которые считаются проблемными.
-PROBLEM_DELIVERY_STATUS_IDS = [3, 6, 9, 10]
-
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
 # --- СПИСОК ИСКЛЮЧЕНИЙ SKU ---
@@ -197,8 +194,11 @@ def handle_check_delivery(message):
         "⏱️ Запускаю проверку статусов доставки...",
         message_thread_id=target_topic_id
     )
+    
     notified_orders = set()
-    check_delivery_issues(notified_orders, target_chat_id, target_topic_id, send_full_report=True)
+    courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+    
+    check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, send_full_report=True)
     
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
@@ -288,6 +288,26 @@ def handle_get_id(message):
     else:
         bot.reply_to(message, "Чтобы узнать ID топика, ответьте этой командой на любое сообщение в топике.")
 
+def get_courier_tracking_statuses_from_baselinker():
+    api_url = "https://api.baselinker.com/connector.php"
+    headers = {'X-BLToken': BASELINKER_API_TOKEN}
+    payload = {
+        "method": "getCourierTrackingStatuses",
+        "parameters": json.dumps({"courier_code": "all"})
+    }
+    
+    try:
+        response = requests.post(api_url, headers=headers, data=payload)
+        response.raise_for_status()
+        data = response.json()
+        
+        if data.get("status") == "SUCCESS":
+            return data.get("couriers", {})
+        return {}
+    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+        print(f"Failed to get courier tracking statuses: {e}")
+        return {}
+
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_stock_checker():
     notified_products = set()
@@ -320,7 +340,7 @@ def scheduled_stock_checker():
         
         time.sleep(CHECK_INTERVAL)
 
-def check_delivery_issues(notified_orders, chat_id, topic_id, send_full_report=False):
+def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, topic_id, send_full_report=False):
     api_url = "https://api.baselinker.com/connector.php"
     headers = {'X-BLToken': BASELINKER_API_TOKEN}
     payload = {
@@ -349,30 +369,37 @@ def check_delivery_issues(notified_orders, chat_id, topic_id, send_full_report=F
             
             packages = order.get('packages', [])
             for package in packages:
-                tracking_status = package.get('tracking_status')
-                if tracking_status in PROBLEM_DELIVERY_STATUS_IDS and order_id not in notified_orders:
-                    problem_orders.append({'order_id': order_id, 'type': 'error'})
-                    notified_orders.add(order_id)
-            
-            if packages:
-                latest_update_timestamp = max(
-                    package.get('last_tracking_update_date', 0)
-                    for package in packages if package.get('last_tracking_update_date')
-                )
+                tracking_status_id = package.get('tracking_status')
+                courier_code = package.get('courier_code')
                 
+                status_name = "Неизвестный статус"
+                if courier_code in courier_tracking_statuses and str(tracking_status_id) in courier_tracking_statuses[courier_code]:
+                    status_name = courier_tracking_statuses[courier_code][str(tracking_status_id)].get('name', 'Неизвестный статус')
+                
+                is_problem = "error" in status_name.lower() or "return" in status_name.lower()
+                is_delivered = "delivered" in status_name.lower() or "dostarczono" in status_name.lower()
+                
+                latest_update_timestamp = package.get('last_tracking_update_date', 0)
                 latest_update = datetime.fromtimestamp(latest_update_timestamp)
-                
-                if (now - latest_update) > delay_threshold and order_id not in notified_orders:
-                    problem_orders.append({'order_id': order_id, 'type': 'delay'})
+                is_delayed = (now - latest_update) > delay_threshold
+
+                if (is_problem or is_delayed) and not is_delivered and order_id not in notified_orders:
+                    problem_orders.append({
+                        'order_id': order_id, 
+                        'status_name': status_name, 
+                        'is_delayed': is_delayed,
+                        'is_problem_status': is_problem
+                    })
                     notified_orders.add(order_id)
         
         if problem_orders:
             message = "⚠️ **Обнаружены проблемы с доставкой!** ⚠️\n\n"
             for p in problem_orders:
-                if p['type'] == 'error':
-                    message += f"Заказ: `{p['order_id']}` - Статус: **Ошибка доставки**\n"
-                elif p['type'] == 'delay':
-                    message += f"Заказ: `{p['order_id']}` - Статус: **Задержка (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)**\n"
+                message += f"Заказ: `{p['order_id']}`\n"
+                message += f"Статус: `{p['status_name']}`\n"
+                if p['is_delayed']:
+                    message += f"❗ **Задержка** (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)\n"
+                message += "\n"
             
             bot.send_message(
                 chat_id,
@@ -402,7 +429,8 @@ def scheduled_delivery_checker():
     while True:
         print(f"[{time.ctime()}] Starting scheduled delivery check.")
         if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
-            check_delivery_issues(notified_orders, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID)
+            courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+            check_delivery_issues(notified_orders, courier_tracking_statuses, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID)
         time.sleep(DELIVERY_CHECK_INTERVAL)
 
 def set_bot_commands(message):
