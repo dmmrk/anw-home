@@ -313,9 +313,24 @@ def scheduled_delivery_checker():
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
     set_bot_commands(message)
-    message_text = "Привет!\n\nВыберите одну из опций ниже:"
+    
+    message_text = (
+        "Привет!\n\n"
+        "Выберите одну из опций ниже:"
+    )
+
+    # Определяем topic_id, если сообщение пришло из топика, иначе None
+    topic_id_to_send = None
+    if message.chat.type in ['group', 'supergroup'] and message.message_thread_id:
+        topic_id_to_send = message.message_thread_id
+
     try:
-        bot.send_message(message.chat.id, message_text, reply_markup=create_main_menu_markup(), message_thread_id=DELIVERY_TOPIC_ID)
+        bot.send_message(
+            message.chat.id,
+            message_text,
+            reply_markup=create_main_menu_markup(),
+            message_thread_id=topic_id_to_send
+        )
     except Exception as e:
         print(f"Failed to send message: {e}")
 
