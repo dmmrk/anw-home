@@ -436,6 +436,7 @@ def get_all_deliveries_for_last_n_days(days, courier_tracking_statuses):
         orders_data = response.json()
         
         if orders_data.get("status") != "SUCCESS":
+            print(f"BaseLinker API returned a non-success status: {orders_data}")
             return []
             
         for order in orders_data.get("orders", []):
@@ -460,8 +461,15 @@ def get_all_deliveries_for_last_n_days(days, courier_tracking_statuses):
                 })
         
         return deliveries_list
-    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
-        print(f"Failed to get deliveries for the last {days} days: {e}")
+    except requests.exceptions.HTTPError as e:
+        print(f"HTTP Error: {e.response.status_code} - {e.response.text}")
+        return []
+    except requests.exceptions.RequestException as e:
+        print(f"Network Error: {e}")
+        return []
+    except json.JSONDecodeError:
+        print("Failed to decode JSON response.")
+        print(f"Response text: {response.text}")
         return []
 
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
