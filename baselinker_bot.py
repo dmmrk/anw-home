@@ -22,7 +22,24 @@ CHECK_INTERVAL = 3600 # 1 час
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
 # --- СПИСОК ИСКЛЮЧЕНИЙ SKU ---
-excluded_skus = set()
+excluded_skus = {
+    'LS-7843HBK', 'LS-7843HB-BK', 'LS-7844K', 'LS-5543BK', 'LS-4050HB-BK',
+    'LS-6045HBK', 'LS-4050HBK', 'LS-5045HBK', 'HD-4645BK', 'LS-7850LBK',
+    'LS-5050BK', 'HD-6151SK', 'LS-7545SRK', 'HD-3745SK', 'HD-3745BK',
+    'HD-4645SK', 'HD-6050BK', 'HD-6050SK', 'HD-8045SK', 'LS-7850RK',
+    'HD-8045BK', 'HD-4944SK', 'HD-5444SK', 'HD-7444SK', 'HD-4845SK',
+    'LD-5045HBK', 'LS-7850LGK', 'LS-7850RBK', 'LS-4050KSK', 'LS-4050KBK',
+    'HD-4050GK', 'HD-3745GK', 'HD-4444K', 'HD-4444BK', 'HD-7843GK',
+    'HD-5848RK', 'HD-5848LBK', 'HD-7444BK', 'HD-7444GK', 'LS-6350LK',
+    'LS-6350RK', 'HN-6350LBK', 'LS-7850LK', 'LS-4745HAK', 'LD-3838K',
+    'HD-4444GK', '4745BK', 'LS-7850RGK', '6350RBK', 'LS-3838K',
+    'HD-5444BK', 'HD-5444GK', 'HD-4645GK', 'LS-5050K', '6545SK', '6545GK',
+    'LS-6642K', 'ADL-7546XK', 'LD-4848K', 'LS-7750K', 'LS-7545BK',
+    'LS-4848K', 'LS-515116K', 'LS-4949K', 'LD-4949K', 'ADL-8650GK',
+    'ADL-510GK', 'ADL-8050GK', 'ADL-8145GK', 'ADL-7845GK', 'ADL-6049GK',
+    'ADL-4545GK', 'LS-5745DK', 'LS-5745K', 'LS-7645K', 'LS-515118K',
+    'HD-5444SK', 'HD-3745SK' # Некоторые SKU повторялись, я их оставил для наглядности
+}
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 def create_main_menu_markup():
@@ -131,7 +148,7 @@ def send_welcome(message):
     set_bot_commands(message)
     
     message_text = (
-        "Кукусики\n\n"
+        "Привет!\n\n"
         "Выберите одну из опций ниже:"
     )
     
@@ -231,7 +248,7 @@ def handle_exclude_sku(message):
         excluded_skus.add(sku_to_exclude)
         bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HA`", message_thread_id=TELEGRAM_TOPIC_ID)
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HAK`", message_thread_id=TELEGRAM_TOPIC_ID)
 
 @bot.message_handler(commands=['include_sku'])
 def handle_include_sku(message):
@@ -243,7 +260,7 @@ def handle_include_sku(message):
         else:
             bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HA`", message_thread_id=TELEGRAM_TOPIC_ID)
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=TELEGRAM_TOPIC_ID)
 
 @bot.message_handler(commands=['get_id'])
 def handle_get_id(message):
@@ -311,5 +328,3 @@ if __name__ == '__main__':
     
     print("Bot started and is now listening for commands. Scheduled checker is also running.")
     bot.polling(none_stop=True)
-    
-    
