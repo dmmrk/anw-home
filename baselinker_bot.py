@@ -29,9 +29,9 @@ DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
 INVENTORY_ID = os.environ.get('INVENTORY_ID')
-TARGET_WAREHOUSE_ID = os.environ.get('TARGET_WAREHOUSE_ID')
+TARGET_WAREHOUSE_KEY = os.environ.get('TARGET_WAREHOUSE_KEY')
 
-if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID, INVENTORY_ID, TARGET_WAREHOUSE_ID]):
+if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID, INVENTORY_ID, TARGET_WAREHOUSE_KEY]):
     logging.error("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
@@ -122,47 +122,28 @@ def create_excluded_list_markup():
     return markup
 
 def get_all_products_details():
-    """Получает полный список товаров с SKU, EAN и т.д."""
+    """Получает полный список товаров с SKU, EAN и т.д., включая сток со всех складов."""
     logging.info("Starting to fetch all products details.")
     parameters = {"inventory_id": INVENTORY_ID}
     response = call_baselinker_api("getInventoryProductsList", parameters)
     if response and response.get("status") == "SUCCESS":
         logging.info("Successfully fetched all product details.")
         return response.get("products", {})
-    logging.error("Failed to fetch all products details.")
+    logging.error("Failed to fetch all product details.")
     return None
 
-def get_stock_from_specific_warehouse():
-    """Получает остатки товаров только с целевого склада."""
-    logging.info(f"Starting to fetch stock from warehouse {TARGET_WAREHOUSE_ID}.")
-    parameters = {
-        "inventory_id": INVENTORY_ID,
-        "warehouse_id": TARGET_WAREHOUSE_ID
-    }
-    response = call_baselinker_api("getInventoryProductsStock", parameters)
-    if response and response.get("status") == "SUCCESS":
-        logging.info("Successfully fetched stock from warehouse.")
-        return response.get("products", {})
-    logging.error("Failed to fetch stock from warehouse.")
-    return None
-
-def get_formatted_products(products_details, products_stock, threshold=None, in_stock_only=False):
-    """Форматирует список товаров для отправки в Telegram, объединяя данные из двух запросов."""
-    if not products_details or not products_stock:
-        return "Не удалось получить данные о товарах или остатках."
+def get_formatted_products(products_data, threshold=None, in_stock_only=False):
+    """Форматирует список товаров для отправки в Telegram."""
+    if not products_data:
+        return "Не удалось получить данные о товарах."
     
     message_lines = []
     
-    # Ключ для получения данных о складе может быть 'bl_ID' или 'fulfillment_ID'
-    warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
-    warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
-
-    for product_id, details in products_details.items():
+    for details in products_data.values():
         try:
             sku = details.get('sku', 'N/A')
-            
-            stock_info = products_stock.get(str(product_id), {}).get('stock', {})
-            total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+            stock_info = details.get('stock', {})
+            total_stock = stock_info.get(TARGET_WAREHOUSE_KEY, 0)
             
             is_in_stock = total_stock > 0
             is_low_stock = total_stock <= STOCK_THRESHOLD
@@ -174,10 +155,9 @@ def get_formatted_products(products_details, products_stock, threshold=None, in_
                 elif threshold is not None and is_low_stock:
                     message_lines.append((sku, total_stock))
         except (ValueError, TypeError) as e:
-            logging.error(f"Error processing product {product_id}: {e}")
+            logging.error(f"Error processing product {sku}: {e}")
             continue
     
-    # Сортировка от большего к меньшему
     message_lines.sort(key=lambda x: x[1], reverse=True)
     
     formatted_message = ""
@@ -417,29 +397,24 @@ def send_long_message(chat_id, text, parse_mode, reply_markup=None, topic_id=Non
     
     return first_message
 
-
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_stock_checker():
     """Периодическая проверка остатков на складе и отправка отчета."""
     notified_products = set()
     while True:
         logging.info(f"[{time.ctime()}] Starting scheduled stock check.")
-        products_details = get_all_products_details()
-        products_stock = get_stock_from_specific_warehouse()
+        products_data = get_all_products_details()
         
-        if products_details and products_stock:
+        if products_data:
             low_stock_items_data = []
             
-            warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
-            warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
-
-            for product_id, details in products_details.items():
+            for details in products_data.values():
                 sku = details.get('sku', '')
                 if sku in excluded_skus:
                     continue
 
-                stock_info = products_stock.get(str(product_id), {}).get('stock', {})
-                total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+                stock_info = details.get('stock', {})
+                total_stock = stock_info.get(TARGET_WAREHOUSE_KEY, 0)
 
                 if total_stock <= STOCK_THRESHOLD:
                     low_stock_items_data.append((sku, total_stock))
@@ -501,20 +476,18 @@ def send_welcome(message):
 
 @bot.message_handler(commands=['in_stock'])
 def handle_in_stock(message):
-    products_details = get_all_products_details()
-    products_stock = get_stock_from_specific_warehouse()
-    if products_details and products_stock:
-        response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_details, products_stock, in_stock_only=True)
+    products_data = get_all_products_details()
+    if products_data:
+        response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_data, in_stock_only=True)
     else:
         response_message = "Не удалось получить список товаров."
     send_long_message(message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['low_stock'])
 def handle_low_stock(message):
-    products_details = get_all_products_details()
-    products_stock = get_stock_from_specific_warehouse()
-    if products_details and products_stock:
-        response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_details, products_stock, threshold=STOCK_THRESHOLD)
+    products_data = get_all_products_details()
+    if products_data:
+        response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_data, threshold=STOCK_THRESHOLD)
     else:
         response_message = "Не удалось получить список товаров."
     send_long_message(message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
@@ -537,23 +510,19 @@ def handle_find_sku(message):
     loading_message = bot.send_message(message.chat.id, "⏱️ Ищу совпадения...", message_thread_id=STOCK_TOPIC_ID)
 
     try:
-        products_details = get_all_products_details()
-        products_stock = get_stock_from_specific_warehouse()
+        products_data = get_all_products_details()
         
-        if not products_details or not products_stock:
+        if not products_data:
             bot.edit_message_text("Не удалось получить данные о товарах для поиска.", message.chat.id, loading_message.message_id)
             return
 
         found_products = []
-        warehouse_key_bl = f'bl_{TARGET_WAREHOUSE_ID}'
-        warehouse_key_fulfillment = f'fulfillment_{TARGET_WAREHOUSE_ID}'
-
-        for product_id, details in products_details.items():
+        for details in products_data.values():
             sku = details.get('sku', '')
             
             if search_query in sku.upper():
-                stock_info = products_stock.get(str(product_id), {}).get('stock', {})
-                total_stock = stock_info.get(warehouse_key_bl, 0) + stock_info.get(warehouse_key_fulfillment, 0)
+                stock_info = details.get('stock', {})
+                total_stock = stock_info.get(TARGET_WAREHOUSE_KEY, 0)
                 
                 found_products.append({'sku': sku, 'stock': total_stock})
         
@@ -593,22 +562,17 @@ def handle_callback_query(call):
     loading_message = bot.send_message(call.message.chat.id, "⏱️ Загружаю...", message_thread_id=call.message.message_thread_id)
     
     try:
+        products_data = get_all_products_details()
+        if not products_data:
+            bot.edit_message_text("Не удалось получить данные о товарах.", call.message.chat.id, loading_message.message_id)
+            return
+
         if call.data == "products_in_stock":
-            products_details = get_all_products_details()
-            products_stock = get_stock_from_specific_warehouse()
-            if products_details and products_stock:
-                response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_details, products_stock, in_stock_only=True)
-            else:
-                response_message = "Не удалось получить список товаров."
+            response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products_data, in_stock_only=True)
             send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
         
         elif call.data == "low_stock":
-            products_details = get_all_products_details()
-            products_stock = get_stock_from_specific_warehouse()
-            if products_details and products_stock:
-                response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_details, products_stock, threshold=STOCK_THRESHOLD)
-            else:
-                response_message = "Не удалось получить список товаров."
+            response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products_data, threshold=STOCK_THRESHOLD)
             send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
         
         elif call.data == "excluded_skus":
@@ -628,7 +592,6 @@ def handle_callback_query(call):
             bot.delete_message(loading_message.chat.id, loading_message.message_id)
         except Exception as e:
             logging.warning(f"Failed to delete loading message: {e}")
-
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
