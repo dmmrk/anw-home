@@ -176,6 +176,7 @@ def get_delivery_tracking_numbers(days=14):
         order_id = order.get('order_id')
         tracking_nr = None
         courier_module = None
+        delivery_date = order.get('date_add')
 
         packages = order.get('packages', [])
         if packages:
@@ -192,7 +193,8 @@ def get_delivery_tracking_numbers(days=14):
         if tracking_nr and courier_module:
             tracking_data[tracking_nr] = {
                 'order_id': order_id,
-                'courier_code': courier_module
+                'courier_code': courier_module,
+                'delivery_date': delivery_date
             }
     return tracking_data
 
@@ -241,30 +243,83 @@ def check_delivery_issues(days):
         last_status = history[-1]
         courier_code = details['courier_code']
         status_code = last_status.get('tracking_status')
-        
+        delivery_date = details['delivery_date']
+
+        # Проверка на задержку (3 дня)
+        delivery_delay = (time.time() - delivery_date) > (86400 * 3)
+
         status_text = "Неизвестный статус"
         if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
             status_text = status_descriptions[courier_code][str(status_code)]
 
+        # Коды ошибок, которые мы считаем проблемными
         problem_codes = [40, 50, 60] 
-        if status_code in problem_codes:
+        if status_code in problem_codes or delivery_delay:
             issue_deliveries.append({
                 'order_id': details['order_id'],
                 'tracking_nr': tracking_nr,
                 'courier': courier_code,
                 'status_text': status_text,
-                'status_code': status_code
+                'status_code': status_code,
+                'delay': delivery_delay
             })
 
     if issue_deliveries:
         report = f"📦 *Отчет о проблемных доставках за {days} дней:*\n\n"
         for item in issue_deliveries:
-            report += f"❌ *Заказ #{item['order_id']}* (Трекинг: `{item['tracking_nr']}`)\n"
+            delay_text = " (Задержка > 3 дней)" if item['delay'] else ""
+            report += f"❌ *Заказ #{item['order_id']}* (Трекинг: `{item['tracking_nr']}`){delay_text}\n"
             report += f"  Курьер: {item['courier']}\n"
             report += f"  Статус: {item['status_text']} (Код: {item['status_code']})\n\n"
         return report
     else:
         return f"✅ *Все доставки за последние {days} дней в норме.*"
+
+def get_delivery_list(days):
+    """
+    Получает полный список доставок за N дней с их статусами.
+    """
+    tracking_data = get_delivery_tracking_numbers(days=days)
+    if not tracking_data:
+        return f"📦 За последние {days} дней нет доставок."
+
+    status_histories = get_tracking_status_history(tracking_data)
+    if not status_histories:
+        return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
+
+    status_descriptions = get_tracking_statuses_descriptions()
+    
+    report_lines = []
+    
+    for tracking_nr, details in tracking_data.items():
+        history = status_histories.get(tracking_nr, [])
+        last_status_text = "Статус неизвестен"
+        if history:
+            last_status = history[-1]
+            courier_code = details['courier_code']
+            status_code = last_status.get('tracking_status')
+            
+            if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
+                last_status_text = status_descriptions[courier_code][str(status_code)]
+        
+        report_lines.append({
+            'order_id': details['order_id'],
+            'courier': details['courier_code'],
+            'tracking_nr': tracking_nr,
+            'status': last_status_text
+        })
+    
+    if not report_lines:
+        return f"📦 За последние {days} дней нет доставок."
+
+    report = f"📦 *Список доставок за последние {days} дней:*\n\n"
+    for item in report_lines:
+        report += f"**Заказ #{item['order_id']}**\n"
+        report += f"  Курьер: {item['courier']}\n"
+        report += f"  Трекинг: `{item['tracking_nr']}`\n"
+        report += f"  Статус: {item['status']}\n\n"
+
+    return report
 
 
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
@@ -395,7 +450,7 @@ def handle_callback_query(call):
         bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
 
     elif call.data == "deliveries_last_3_days":
-        report = check_delivery_issues(3)
+        report = get_delivery_list(3)
         bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
 
 
