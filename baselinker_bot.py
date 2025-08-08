@@ -322,7 +322,7 @@ def check_delivery_issues(notified_orders, send_full_report=False):
     payload = {
         "method": "getOrders",
         "parameters": json.dumps({
-            "date_from": int(time.time()) - (86400 * 30), # Проверяем заказы за последние 30 дней
+            "date_from": int(time.time()) - (86400 * 14), # Проверяем заказы за последние 30 дней
             "get_unconfirmed_orders": True,
             "get_packages": True # Запрашиваем информацию о посылках
         })
