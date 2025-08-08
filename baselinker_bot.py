@@ -253,7 +253,7 @@ def check_delivery_issues(days):
     
     for item in deliveries:
         status_code = int(item.get('tracking_status', 0))
-        delivery_date = item.get('delivery_date')
+        delivery_date = item.get('date_add')
 
         if delivery_date is None:
             logging.debug(f"Skipping delivery {item['tracking_nr']} due to missing date_add.")
