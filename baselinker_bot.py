@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta
 
 # --- НАСТРОЙКИ ---
-BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
+BASELINKER_API_TOKEN = os.environ.get('BASELINER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
 TELEGRAM_TOPIC_ID = os.environ.get('TELEGRAM_TOPIC_ID')
@@ -211,33 +211,41 @@ def handle_check_delivery(message):
 def handle_deliveries_7_days(message):
     target_chat_id = message.chat.id
     target_topic_id = message.message_thread_id
-
+    
     loading_message = bot.send_message(
         target_chat_id,
         "⏱️ Загружаю список доставок за последние 7 дней...",
         message_thread_id=target_topic_id
     )
 
-    courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-    
-    deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
-    
-    if deliveries:
-        message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
-        for delivery in deliveries:
-            message_text += f"Заказ: `{delivery['order_id']}`\n"
-            message_text += f"Статус: `{delivery['status_name']}`\n"
-            message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
-    else:
-        message_text = "Не удалось получить данные о доставках за последние 7 дней."
-    
-    bot.edit_message_text(
-        message_text,
-        loading_message.chat.id,
-        loading_message.message_id,
-        parse_mode='Markdown',
-        reply_markup=create_go_back_markup()
-    )
+    try:
+        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+        deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
+        
+        if deliveries:
+            message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
+            for delivery in deliveries:
+                message_text += f"Заказ: `{delivery['order_id']}`\n"
+                message_text += f"Статус: `{delivery['status_name']}`\n"
+                message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
+        else:
+            message_text = "Не удалось получить данные о доставках за последние 7 дней. Возможные причины: нет доставок за этот период или ошибка API."
+        
+        bot.edit_message_text(
+            message_text,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown',
+            reply_markup=create_go_back_markup()
+        )
+    except requests.exceptions.RequestException as e:
+        error_message = f"❌ **Ошибка запроса к BaseLinker API:**\n`{e}`"
+        bot.edit_message_text(
+            error_message,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown'
+        )
     
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback", "last_7_days_deliveries"])
 def handle_callback_query(call):
@@ -296,30 +304,34 @@ def handle_callback_query(call):
         check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, loading_message.message_id, send_full_report=True)
 
     elif call.data == "last_7_days_deliveries":
-        bot.edit_message_text(
-            "⏱️ Загружаю список доставок за последние 7 дней...",
-            loading_message.chat.id,
-            loading_message.message_id,
-        )
-        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-        deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
-        
-        if deliveries:
-            message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
-            for delivery in deliveries:
-                message_text += f"Заказ: `{delivery['order_id']}`\n"
-                message_text += f"Статус: `{delivery['status_name']}`\n"
-                message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
-        else:
-            message_text = "Не удалось получить данные о доставках за последние 7 дней."
-        
-        bot.edit_message_text(
-            message_text,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown',
-            reply_markup=create_go_back_markup()
-        )
+        try:
+            courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
+            deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
+            
+            if deliveries:
+                message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
+                for delivery in deliveries:
+                    message_text += f"Заказ: `{delivery['order_id']}`\n"
+                    message_text += f"Статус: `{delivery['status_name']}`\n"
+                    message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
+            else:
+                message_text = "Не удалось получить данные о доставках за последние 7 дней. Возможные причины: нет доставок за этот период или ошибка API."
+            
+            bot.edit_message_text(
+                message_text,
+                loading_message.chat.id,
+                loading_message.message_id,
+                parse_mode='Markdown',
+                reply_markup=create_go_back_markup()
+            )
+        except requests.exceptions.RequestException as e:
+            error_message = f"❌ **Ошибка запроса к BaseLinker API:**\n`{e}`"
+            bot.edit_message_text(
+                error_message,
+                loading_message.chat.id,
+                loading_message.message_id,
+                parse_mode='Markdown'
+            )
 
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
