@@ -450,3 +450,4 @@ if __name__ == '__main__':
 
     print("Bot started and is now listening for commands. Scheduled checkers are also running.")
     bot.polling(none_stop=True)
+    
