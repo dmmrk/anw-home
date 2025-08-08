@@ -32,7 +32,7 @@ if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY
     logging.error("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
-INVENTORY_ID = "45003"
+INVENTORY_ID = "59083"
 STOCK_THRESHOLD = 10
 CHECK_INTERVAL_STOCK = 3600  # 1 час
 CHECK_INTERVAL_DELIVERY = 86400  # 24 часа
