@@ -50,7 +50,7 @@ def get_products_from_baselinker():
         print("Failed to decode JSON response.")
         return None
 
-def get_formatted_products(products, threshold=None):
+def get_formatted_products(products, threshold=None, in_stock_only=False):
     """Formats a list of products into a simple string with SKU and total stock."""
     if not products:
         return "Не удалось получить данные о товаров."
@@ -62,8 +62,17 @@ def get_formatted_products(products, threshold=None):
             sku = info.get('sku', 'N/A')
             total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
 
-            if sku not in excluded_skus and (threshold is None or total_stock <= threshold):
-                message_lines.append((sku, total_stock))
+            is_in_stock = total_stock > 0
+            is_low_stock = total_stock < STOCK_THRESHOLD
+            is_excluded = sku in excluded_skus
+
+            if not is_excluded:
+                if in_stock_only and is_in_stock:
+                    message_lines.append((sku, total_stock))
+                elif threshold is not None and is_low_stock:
+                    message_lines.append((sku, total_stock))
+                elif threshold is None and not in_stock_only:
+                    message_lines.append((sku, total_stock))
         except (ValueError, TypeError):
             continue
     
@@ -71,58 +80,86 @@ def get_formatted_products(products, threshold=None):
     
     formatted_message = ""
     if not message_lines:
-        return "🎉 Все товары в наличии!"
+        if in_stock_only:
+            return "Все товары распроданы."
+        else:
+            return "🎉 Все товары в наличии!"
 
     for sku, stock in message_lines:
-        formatted_message += f"{sku} - {stock}\n"
+        formatted_message += f"`{sku}` - **{stock}**\n"
     
     return formatted_message.strip()
+
+def get_formatted_excluded_skus():
+    if not excluded_skus:
+        return "Список исключений пуст."
+    
+    message = "Товары в списке исключений:\n"
+    for sku in sorted(list(excluded_skus)):
+        message += f"- `{sku}`\n"
+    return message
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    keyboard = telebot.types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
-    button_all = telebot.types.KeyboardButton('Общий список товаров')
-    button_low_stock = telebot.types.KeyboardButton('Товары < 10')
-    keyboard.add(button_all, button_low_stock)
+    set_bot_commands(message)
     
-    bot.reply_to(message, "Привет! Я бот для проверки остатков в BaseLinker.\n"
-                          "Выберите команду ниже:", reply_markup=keyboard)
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(
+        telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
+        telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
+    )
+    markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
+    
+    welcome_message = bot.send_message(
+        message.chat.id, 
+        "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
+        "Выберите одну из опций ниже:", 
+        reply_markup=markup,
+        message_thread_id=TELEGRAM_TOPIC_ID
+    )
 
-@bot.message_handler(func=lambda message: message.text == 'Общий список товаров')
-@bot.message_handler(commands=['all_products'])
-def handle_all_products(message):
-    bot.send_message(message.chat.id, "⏱ Загружаю полный список товаров, пожалуйста, подождите...", message_thread_id=TELEGRAM_TOPIC_ID)
-    products = get_products_from_baselinker()
-    if products:
-        response_message = get_formatted_products(products)
-        
-        message_parts = []
-        current_message_part = ""
-        for line in response_message.split('\n'):
-            if len(current_message_part) + len(line) + 1 < 4096:
-                current_message_part += line + '\n'
-            else:
-                message_parts.append(current_message_part)
-                current_message_part = line + '\n'
-        message_parts.append(current_message_part)
+    try:
+        bot.pin_chat_message(
+            welcome_message.chat.id, 
+            welcome_message.message_id, 
+            disable_notification=True
+        )
+    except Exception as e:
+        print(f"Failed to pin message: {e}")
 
-        for part in message_parts:
-            if part.strip():
-                bot.send_message(message.chat.id, part, parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
-    else:
-        bot.send_message(message.chat.id, "Не удалось получить список товаров.", parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus"])
+def handle_callback_query(call):
+    bot.edit_message_text(
+        "⏱ Загружаю...",
+        call.message.chat.id,
+        call.message.message_id,
+        message_thread_id=TELEGRAM_TOPIC_ID
+    )
+    
+    if call.data == "products_in_stock":
+        products = get_products_from_baselinker()
+        if products:
+            response_message = get_formatted_products(products, in_stock_only=True)
+        else:
+            response_message = "Не удалось получить список товаров."
+    
+    elif call.data == "low_stock":
+        products = get_products_from_baselinker()
+        if products:
+            response_message = get_formatted_products(products, threshold=STOCK_THRESHOLD)
+        else:
+            response_message = "Не удалось получить список товаров."
+    
+    elif call.data == "excluded_skus":
+        response_message = get_formatted_excluded_skus()
 
-@bot.message_handler(func=lambda message: message.text == 'Товары < 10')
-@bot.message_handler(commands=['low_stock'])
-def handle_low_stock(message):
-    bot.send_message(message.chat.id, "⏱ Загружаю список товаров с низким остатком...", message_thread_id=TELEGRAM_TOPIC_ID)
-    products = get_products_from_baselinker()
-    if products:
-        response_message = get_formatted_products(products, threshold=STOCK_THRESHOLD)
-    else:
-        response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=TELEGRAM_TOPIC_ID)
+    bot.send_message(
+        call.message.chat.id,
+        response_message,
+        parse_mode='Markdown',
+        message_thread_id=TELEGRAM_TOPIC_ID
+    )
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
@@ -156,9 +193,18 @@ def handle_get_id(message):
     else:
         bot.reply_to(message, "Чтобы узнать ID топика, ответьте этой командой на любое сообщение в топике.")
 
+# --- ФУНКЦИЯ ДЛЯ УСТАНОВКИ КОМАНД ---
+def set_bot_commands(message):
+    commands = [
+        telebot.types.BotCommand("/start", "Приветственное сообщение и кнопки"),
+        telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
+        telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
+        telebot.types.BotCommand("/get_id", "Получить ID топика"),
+    ]
+    bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
+
 # --- ФУНКЦИЯ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
 def scheduled_checker():
-    """A separate thread for periodic stock checks and notifications."""
     notified_products = set()
     while True:
         print(f"[{time.ctime()}] Starting scheduled stock check.")
