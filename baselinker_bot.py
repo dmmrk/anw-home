@@ -20,8 +20,8 @@ if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY
     print("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
-INVENTORY_ID = "35062"  
-STOCK_THRESHOLD = 10  
+INVENTORY_ID = "35062"
+STOCK_THRESHOLD = 10
 CHECK_INTERVAL_STOCK = 3600  # 1 час
 CHECK_INTERVAL_DELIVERY = 86400  # 24 часа
 
@@ -65,7 +65,11 @@ def call_baselinker_api(method, parameters=None):
         return response.json()
     except requests.exceptions.RequestException as e:
         error_message = f"🚨 *Ошибка API Baselinker ({method}):* Не удалось выполнить запрос. Подробности: `{e}`"
-        bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+        # Отправка сообщения об ошибке в Telegram, если чат-ID доступен
+        if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
+            bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+        else:
+            print(f"Error: {error_message}")
         return None
 
 def create_main_menu_markup():
@@ -200,25 +204,15 @@ def get_delivery_tracking_numbers(days=14):
             }
     return tracking_data
 
-def get_tracking_status_history(tracking_numbers):
+def get_tracking_status_history_batch(tracking_numbers):
     """Получает историю статусов для списка номеров отслеживания."""
     if not tracking_numbers:
         return {}
     
-    chunks = [list(tracking_numbers.keys())[i:i + 100] for i in range(0, len(tracking_numbers), 100)]
-    all_statuses = {}
-    for chunk in chunks:
-        parameters = {"package_numbers": chunk}
-        response = call_baselinker_api('getCourierPackagesStatusHistory', parameters)
-        if response and response.get('status') == 'SUCCESS':
-            all_statuses.update(response.get('statuses', {}))
-    return all_statuses
-
-def get_tracking_statuses_descriptions():
-    """Получает описание статусов отслеживания для всех курьеров."""
-    response = call_baselinker_api('getCourierTrackingStatuses')
+    parameters = {"package_numbers": list(tracking_numbers.keys())}
+    response = call_baselinker_api('getCourierPackagesStatusHistory', parameters)
     if response and response.get('status') == 'SUCCESS':
-        return response.get('statuses', {})
+        return response.get('packages_history', {})
     return {}
 
 def check_delivery_issues(days):
@@ -231,36 +225,61 @@ def check_delivery_issues(days):
     if not tracking_data:
         return f"📦 За последние {days} дней нет доставок."
 
-    status_histories = get_tracking_status_history(tracking_data)
+    status_histories = get_tracking_status_history_batch(tracking_data)
     if not status_histories:
         return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
 
-    status_descriptions = get_tracking_statuses_descriptions()
-
     issue_deliveries = []
     
-    for tracking_nr, details in tracking_data.items():
-        history = status_histories.get(tracking_nr, [])
+    # Стандартизированные коды статусов Baselinker
+    delivered_codes = {5}
+    problem_codes = {3, 6, 9, 10, 12}
+    
+    # Словарное описание статусов для удобного отображения в отчете
+    status_descriptions_map = {
+        0: 'Неизвестно',
+        1: 'Курьерская этикетка создана',
+        2: 'Отправлено',
+        3: 'Не доставлено',
+        4: 'Отправлено для доставки',
+        5: 'Доставлено',
+        6: 'Возврат',
+        7: 'Aviso',
+        8: 'Ожидание в пункте',
+        9: 'Потеряно',
+        10: 'Отменено',
+        11: 'В пути',
+        12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
+        13: 'Передано за границу',
+    }
+    
+    for tracking_nr, history in status_histories.items():
         if not history:
             continue
         
         last_status = history[-1]
-        courier_code = details['courier_code']
         status_code = last_status.get('tracking_status')
-        delivery_date = details['delivery_date']
+        delivery_date = tracking_data.get(tracking_nr, {}).get('delivery_date')
 
-        # Проверка на задержку (3 дня)
+        if delivery_date is None:
+            continue
+
+        # 1. Проверяем, доставлена ли посылка. Если да, пропускаем.
+        if status_code in delivered_codes:
+            continue
+
+        # 2. Проверяем наличие проблем (неудачная доставка, возврат, потеря)
+        is_problem_status = status_code in problem_codes
+        
+        # 3. Проверяем задержку (более 3 дней)
         delivery_delay = (time.time() - delivery_date) > (86400 * 3)
 
-        status_text = "Неизвестный статус"
-        if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
-            status_text = status_descriptions[courier_code][str(status_code)]
-
-        # Коды ошибок, которые мы считаем проблемными
-        problem_codes = [40, 50, 60] 
-        if status_code in problem_codes or delivery_delay:
+        if is_problem_status or delivery_delay:
+            courier_code = tracking_data[tracking_nr]['courier_code']
+            status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
+            
             issue_deliveries.append({
-                'order_id': details['order_id'],
+                'order_id': tracking_data[tracking_nr]['order_id'],
                 'tracking_nr': tracking_nr,
                 'courier': courier_code,
                 'status_text': status_text,
@@ -289,31 +308,45 @@ def get_delivery_list(days):
     if not tracking_data:
         return f"📦 За последние {days} дней нет доставок."
 
-    status_histories = get_tracking_status_history(tracking_data)
+    status_histories = get_tracking_status_history_batch(tracking_data)
     if not status_histories:
         return "🚨 *Ошибка:* Не удалось получить историю статусов доставки."
-
-    status_descriptions = get_tracking_statuses_descriptions()
+    
+    # Словарное описание статусов для удобного отображения в отчете
+    status_descriptions_map = {
+        0: 'Неизвестно',
+        1: 'Курьерская этикетка создана',
+        2: 'Отправлено',
+        3: 'Не доставлено',
+        4: 'Отправлено для доставки',
+        5: 'Доставлено',
+        6: 'Возврат',
+        7: 'Aviso',
+        8: 'Ожидание в пункте',
+        9: 'Потеряно',
+        10: 'Отменено',
+        11: 'В пути',
+        12: 'Исключение (ошибка сортировки, другое событие, жалоба)',
+        13: 'Передано за границу',
+    }
     
     report_lines = []
     
-    for tracking_nr, details in tracking_data.items():
-        history = status_histories.get(tracking_nr, [])
+    for tracking_nr, history in status_histories.items():
         last_status_text = "Статус неизвестен"
         if history:
             last_status = history[-1]
-            courier_code = details['courier_code']
             status_code = last_status.get('tracking_status')
-            
-            if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
-                last_status_text = status_descriptions[courier_code][str(status_code)]
+            last_status_text = status_descriptions_map.get(status_code, "Неизвестный статус")
         
-        report_lines.append({
-            'order_id': details['order_id'],
-            'courier': details['courier_code'],
-            'tracking_nr': tracking_nr,
-            'status': last_status_text
-        })
+        details = tracking_data.get(tracking_nr, {})
+        if details:
+            report_lines.append({
+                'order_id': details['order_id'],
+                'courier': details['courier_code'],
+                'tracking_nr': tracking_nr,
+                'status': last_status_text
+            })
     
     if not report_lines:
         return f"📦 За последние {days} дней нет доставок."
@@ -336,7 +369,7 @@ def scheduled_stock_checker():
         products = get_products_from_baselinker()
         if products:
             low_stock_items = {
-                product_id for product_id, info in products.items() 
+                product_id for product_id, info in products.items()
                 if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
             }
 
