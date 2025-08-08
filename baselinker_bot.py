@@ -4,25 +4,26 @@ import os
 import telebot
 import threading
 import time
-from datetime import datetime, timedelta
+from dotenv import load_dotenv
+
+# Загрузка переменных окружения из .env файла
+load_dotenv()
 
 # --- НАСТРОЙКИ ---
 BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID') # Эта переменная теперь не обязательна для запуска
-TELEGRAM_TOPIC_ID = os.environ.get('TELEGRAM_TOPIC_ID')
+TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
 DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
+STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
-# Проверка только критически важных переменных
-if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN]):
-    print("FATAL ERROR: One or more critical environment variables are not set.")
+if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID, STOCK_TOPIC_ID]):
+    print("FATAL ERROR: One or more environment variables are not set. Check your .env file.")
     exit()
 
-INVENTORY_ID = "35062"
-STOCK_THRESHOLD = 10
-CHECK_INTERVAL = 3600 # 1 час для проверки остатков
-DELIVERY_CHECK_INTERVAL = 3600 # 1 час для проверки доставки
-DELIVERY_DELAY_DAYS = 3 # Количество дней без обновления, которое считается задержкой
+INVENTORY_ID = "35062"  
+STOCK_THRESHOLD = 10  
+CHECK_INTERVAL_STOCK = 3600 # 1 час
+CHECK_INTERVAL_DELIVERY = 86400 # 24 часа
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
@@ -47,28 +48,44 @@ excluded_skus = {
 }
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+def call_baselinker_api(method, parameters=None):
+    """Выполняет запрос к Baselinker API с общей обработкой ошибок."""
+    if parameters is None:
+        parameters = {}
+    
+    headers = {'X-BLToken': BASELINKER_API_TOKEN}
+    payload = {
+        'method': method,
+        'parameters': json.dumps(parameters)
+    }
+
+    try:
+        response = requests.post("https://api.baselinker.com/connector.php", headers=headers, data=payload)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        error_message = f"🚨 *Ошибка API Baselinker ({method}):* Не удалось выполнить запрос. Подробности: `{e}`"
+        bot.send_message(TELEGRAM_CHAT_ID, error_message, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+        return None
+
 def create_main_menu_markup():
+    """Создает главную инлайн-клавиатуру."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(
         telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
         telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
     )
-    markup.add(
-        telebot.types.InlineKeyboardButton("Проверить доставки", callback_data="check_delivery_callback"),
-        telebot.types.InlineKeyboardButton("Доставки за 7 дней", callback_data="last_7_days_deliveries")
-    )
-    markup.add(
-        telebot.types.InlineKeyboardButton("Поиск по SKU", switch_inline_query_current_chat='/check_sku '),
-        telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus")
-    )
+    markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
     return markup
 
 def create_go_back_markup():
+    """Создает кнопку 'Главное меню'."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
     return markup
 
 def create_excluded_list_markup():
+    """Создает кнопки для управления списком исключений."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(telebot.types.InlineKeyboardButton("Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
     markup.add(telebot.types.InlineKeyboardButton("Удалить SKU", switch_inline_query_current_chat='/include_sku '))
@@ -76,42 +93,25 @@ def create_excluded_list_markup():
     return markup
 
 def get_products_from_baselinker():
-    api_url = "https://api.baselinker.com/connector.php"
-    headers = {'X-BLToken': BASELINKER_API_TOKEN}
-    payload = {
-        "method": "getInventoryProductsList",
-        "parameters": json.dumps({"inventory_id": INVENTORY_ID})
-    }
-    
-    try:
-        response = requests.post(api_url, headers=headers, data=payload)
-        response.raise_for_status()
-        products_data = response.json()
-        
-        if products_data.get("status") != "SUCCESS":
-            return None
-            
-        return products_data.get("products", {})
-    except requests.exceptions.RequestException as e:
-        print(f"Network Error: {e}")
-        return None
-    except json.JSONDecodeError:
-        print("Failed to decode JSON response.")
-        return None
+    """Получает полный список товаров из Baselinker."""
+    response = call_baselinker_api("getInventoryProductsList", {"inventory_id": INVENTORY_ID})
+    if response and response.get("status") == "SUCCESS":
+        return response.get("products", {})
+    return None
 
 def get_formatted_products(products, threshold=None, in_stock_only=False):
+    """Форматирует список товаров для отправки в Telegram."""
     if not products:
-        return "Не удалось получить данные о товаров."
+        return "Не удалось получить данные о товарах."
     
     message_lines = []
-
     for product_id, info in products.items():
         try:
             sku = info.get('sku', 'N/A')
             total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
 
             is_in_stock = total_stock > 0
-            is_low_stock = total_stock < STOCK_THRESHOLD
+            is_low_stock = total_stock <= STOCK_THRESHOLD
             is_excluded = sku in excluded_skus
 
             if not is_excluded:
@@ -139,6 +139,7 @@ def get_formatted_products(products, threshold=None, in_stock_only=False):
     return formatted_message.strip()
 
 def get_formatted_excluded_skus():
+    """Форматирует список исключений."""
     message = "*Список исключений:*\n\n"
     if not excluded_skus:
         message += "Список исключений пуст."
@@ -149,24 +150,172 @@ def get_formatted_excluded_skus():
     message += "\nЧтобы добавить или удалить SKU, нажмите на кнопку ниже или используйте команды:\n"
     return message
 
+
+# --- НОВАЯ ЛОГИКА ДЛЯ ДОСТАВОК ---
+
+def get_delivery_tracking_numbers(days=14):
+    """
+    Получает номера отслеживания для всех заказов за последние N дней.
+    Приоритет: сначала массив 'packages', затем 'delivery_package_nr'.
+    """
+    date_from = int(time.time()) - (86400 * days)
+    parameters = {
+        "date_from": date_from,
+        "get_unconfirmed_orders": True,
+        "get_packages": True
+    }
+    response = call_baselinker_api('getOrders', parameters)
+    
+    if not response or response.get('status') != 'SUCCESS':
+        return {}
+
+    tracking_data = {}
+    for order in response.get('orders', []):
+        order_id = order.get('order_id')
+        tracking_nr = None
+        courier_module = None
+
+        packages = order.get('packages', [])
+        if packages:
+            for package in packages:
+                if package.get('package_number'):
+                    tracking_nr = package.get('package_number')
+                    courier_module = package.get('courier_code')
+                    break
+        
+        if not tracking_nr and order.get('delivery_package_nr'):
+            tracking_nr = order.get('delivery_package_nr')
+            courier_module = order.get('delivery_package_module')
+
+        if tracking_nr and courier_module:
+            tracking_data[tracking_nr] = {
+                'order_id': order_id,
+                'courier_code': courier_module
+            }
+    return tracking_data
+
+def get_tracking_status_history(tracking_numbers):
+    """Получает историю статусов для списка номеров отслеживания."""
+    if not tracking_numbers:
+        return {}
+    
+    chunks = [list(tracking_numbers.keys())[i:i + 100] for i in range(0, len(tracking_numbers), 100)]
+    all_statuses = {}
+    for chunk in chunks:
+        parameters = {"package_numbers": chunk}
+        response = call_baselinker_api('getCourierPackagesStatusHistory', parameters)
+        if response and response.get('status') == 'SUCCESS':
+            all_statuses.update(response.get('statuses', {}))
+    return all_statuses
+
+def get_tracking_statuses_descriptions():
+    """Получает описание статусов отслеживания для всех курьеров."""
+    response = call_baselinker_api('getCourierTrackingStatuses')
+    if response and response.get('status') == 'SUCCESS':
+        return response.get('statuses', {})
+    return {}
+
+def check_delivery_issues():
+    """Основная функция для проверки статусов доставки и отправки отчета."""
+    print(f"[{time.ctime()}] Starting scheduled delivery check.")
+    
+    tracking_data = get_delivery_tracking_numbers(days=14)
+    if not tracking_data:
+        bot.send_message(TELEGRAM_CHAT_ID, "📦 За последние 14 дней нет доставок.", message_thread_id=DELIVERY_TOPIC_ID)
+        return
+
+    status_histories = get_tracking_status_history(tracking_data)
+    if not status_histories:
+        bot.send_message(TELEGRAM_CHAT_ID, "🚨 *Ошибка:* Не удалось получить историю статусов доставки.", parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+        return
+
+    status_descriptions = get_tracking_statuses_descriptions()
+
+    issue_deliveries = []
+    
+    for tracking_nr, details in tracking_data.items():
+        history = status_histories.get(tracking_nr, [])
+        if not history:
+            continue
+        
+        last_status = history[-1]
+        courier_code = details['courier_code']
+        status_code = last_status.get('tracking_status')
+        
+        status_text = "Неизвестный статус"
+        if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
+            status_text = status_descriptions[courier_code][str(status_code)]
+
+        problem_codes = [40, 50, 60] 
+        if status_code in problem_codes:
+            issue_deliveries.append({
+                'order_id': details['order_id'],
+                'tracking_nr': tracking_nr,
+                'courier': courier_code,
+                'status_text': status_text,
+                'status_code': status_code
+            })
+
+    if issue_deliveries:
+        report = "📦 *Отчет о проблемных доставках:*\n\n"
+        for item in issue_deliveries:
+            report += f"❌ *Заказ #{item['order_id']}* (Трекинг: `{item['tracking_nr']}`)\n"
+            report += f"  Курьер: {item['courier']}\n"
+            report += f"  Статус: {item['status_text']} (Код: {item['status_code']})\n\n"
+        bot.send_message(TELEGRAM_CHAT_ID, report, parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+    else:
+        bot.send_message(TELEGRAM_CHAT_ID, "✅ *Все доставки за последние 14 дней в норме.*", parse_mode='Markdown', message_thread_id=DELIVERY_TOPIC_ID)
+    print(f"[{time.ctime()}] Delivery check finished.")
+
+
+# --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
+def scheduled_stock_checker():
+    """Периодическая проверка остатков на складе и отправка отчета."""
+    notified_products = set()
+    while True:
+        print(f"[{time.ctime()}] Starting scheduled stock check.")
+        products = get_products_from_baselinker()
+        if products:
+            low_stock_items = {
+                product_id for product_id, info in products.items() 
+                if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
+            }
+
+            new_low_stock = low_stock_items - notified_products
+            
+            if new_low_stock:
+                message = f"🔥 *Низкий остаток товара!* 🔥\n\nСледующие товары требуют внимания (Остаток <= {STOCK_THRESHOLD}):\n\n"
+                
+                for product_id in new_low_stock:
+                    info = products.get(product_id)
+                    total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
+                    message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
+                
+                try:
+                    bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
+                    notified_products = low_stock_items
+                except Exception as e:
+                    print(f"Failed to send Telegram message in scheduled check: {e}")
+            else:
+                print("No new low-stock items found.")
+        print(f"[{time.ctime()}] Stock check finished. Next check in {CHECK_INTERVAL_STOCK} seconds.")
+        time.sleep(CHECK_INTERVAL_STOCK)
+
+def scheduled_delivery_checker():
+    """Периодическая проверка статусов доставки."""
+    while True:
+        check_delivery_issues()
+        print(f"[{time.ctime()}] Delivery check finished. Next check in {CHECK_INTERVAL_DELIVERY} seconds.")
+        time.sleep(CHECK_INTERVAL_DELIVERY)
+
+
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
     set_bot_commands(message)
-    
-    message_text = (
-        "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
-        "Выберите одну из опций ниже:"
-    )
-    
+    message_text = "Привет!\n\nВыберите одну из опций ниже:"
     try:
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        bot.send_message(
-            message.chat.id,
-            message_text,
-            reply_markup=create_main_menu_markup(),
-            message_thread_id=topic_id
-        )
+        bot.send_message(message.chat.id, message_text, reply_markup=create_main_menu_markup(), message_thread_id=DELIVERY_TOPIC_ID)
     except Exception as e:
         print(f"Failed to send message: {e}")
 
@@ -177,8 +326,7 @@ def handle_in_stock(message):
         response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
     else:
         response_message = "Не удалось получить список товаров."
-    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=topic_id)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['low_stock'])
 def handle_low_stock(message):
@@ -187,88 +335,25 @@ def handle_low_stock(message):
         response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
     else:
         response_message = "Не удалось получить список товаров."
-    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=topic_id)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['excluded'])
 def handle_excluded_skus_command(message):
     response_message = get_formatted_excluded_skus()
-    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=topic_id)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=STOCK_TOPIC_ID)
 
-@bot.message_handler(commands=['check_delivery'])
-def handle_check_delivery(message):
-    target_chat_id = message.chat.id
-    target_topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else DELIVERY_TOPIC_ID
-    
-    loading_message = bot.send_message(
-        target_chat_id,
-        "⏱️ Запускаю проверку статусов доставки...",
-        message_thread_id=target_topic_id
-    )
-    
-    notified_orders = set()
-    courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-    
-    check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, loading_message.message_id, send_full_report=True)
-
-@bot.message_handler(commands=['deliveries_7_days'])
-def handle_deliveries_7_days(message):
-    target_chat_id = message.chat.id
-    target_topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else DELIVERY_TOPIC_ID
-    
-    loading_message = bot.send_message(
-        target_chat_id,
-        "⏱️ Загружаю список доставок за последние 7 дней...",
-        message_thread_id=target_topic_id
-    )
-
-    try:
-        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-        deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
-        
-        if deliveries:
-            message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
-            for delivery in deliveries:
-                message_text += f"Заказ: `{delivery['order_id']}`\n"
-                message_text += f"Статус: `{delivery['status_name']}`\n"
-                message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
-        else:
-            message_text = "Не удалось получить данные о доставках за последние 7 дней. Возможные причины: нет доставок за этот период или ошибка API."
-        
-        bot.edit_message_text(
-            message_text,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown',
-            reply_markup=create_go_back_markup()
-        )
-    except requests.exceptions.RequestException as e:
-        error_message = f"❌ **Ошибка запроса к BaseLinker API:**\n`{e}`"
-        bot.edit_message_text(
-            error_message,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown'
-        )
-    
-@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback", "last_7_days_deliveries"])
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
-            "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
-            "Выберите одну из опций ниже:",
+            "Привет!\n\nВыберите одну из опций ниже:",
             call.message.chat.id,
             call.message.message_id,
             reply_markup=create_main_menu_markup()
         )
         return
 
-    loading_message = bot.edit_message_text(
-        "⏱️ Загружаю...",
-        call.message.chat.id,
-        call.message.message_id
-    )
+    loading_message = bot.edit_message_text("⏱️ Загружаю...", call.message.chat.id, call.message.message_id)
     
     if call.data == "products_in_stock":
         products = get_products_from_baselinker()
@@ -276,13 +361,7 @@ def handle_callback_query(call):
             response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
         else:
             response_message = "Не удалось получить список товаров."
-        bot.edit_message_text(
-            response_message,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown',
-            reply_markup=create_go_back_markup()
-        )
+        bot.edit_message_text(response_message, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
     
     elif call.data == "low_stock":
         products = get_products_from_baselinker()
@@ -290,74 +369,20 @@ def handle_callback_query(call):
             response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
         else:
             response_message = "Не удалось получить список товаров."
-        bot.edit_message_text(
-            response_message,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown',
-            reply_markup=create_go_back_markup()
-        )
+        bot.edit_message_text(response_message, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
     
-    elif call.data == "check_delivery_callback":
-        bot.edit_message_text(
-            "⏱️ Запускаю проверку статусов доставки...",
-            loading_message.chat.id,
-            loading_message.message_id,
-        )
-        notified_orders = set()
-        courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-        check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, loading_message.message_id, send_full_report=True)
-
-    elif call.data == "last_7_days_deliveries":
-        try:
-            courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-            deliveries = get_all_deliveries_for_last_n_days(7, courier_tracking_statuses)
-            
-            if deliveries:
-                message_text = "🚚 **Доставки за последние 7 дней:**\n\n"
-                for delivery in deliveries:
-                    message_text += f"Заказ: `{delivery['order_id']}`\n"
-                    message_text += f"Статус: `{delivery['status_name']}`\n"
-                    message_text += f"Последнее обновление: `{delivery['last_update']}`\n\n"
-            else:
-                message_text = "Не удалось получить данные о доставках за последние 7 дней. Возможные причины: нет доставок за этот период или ошибка API."
-            
-            bot.edit_message_text(
-                message_text,
-                loading_message.chat.id,
-                loading_message.message_id,
-                parse_mode='Markdown',
-                reply_markup=create_go_back_markup()
-            )
-        except requests.exceptions.RequestException as e:
-            error_message = f"❌ **Ошибка запроса к BaseLinker API:**\n`{e}`"
-            bot.edit_message_text(
-                error_message,
-                loading_message.chat.id,
-                loading_message.message_id,
-                parse_mode='Markdown'
-            )
-
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
-        bot.edit_message_text(
-            response_message,
-            loading_message.chat.id,
-            loading_message.message_id,
-            parse_mode='Markdown',
-            reply_markup=create_excluded_list_markup()
-        )
+        bot.edit_message_text(response_message, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_excluded_list_markup())
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
     try:
         sku_to_exclude = message.text.split(' ', 1)[1].strip()
         excluded_skus.add(sku_to_exclude)
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=topic_id)
+        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=STOCK_TOPIC_ID)
     except IndexError:
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HAK`", message_thread_id=topic_id)
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HAK`", message_thread_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['include_sku'])
 def handle_include_sku(message):
@@ -365,49 +390,11 @@ def handle_include_sku(message):
         sku_to_include = message.text.split(' ', 1)[1].strip()
         if sku_to_include in excluded_skus:
             excluded_skus.remove(sku_to_include)
-            topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` удалено из списка исключений.", message_thread_id=topic_id)
+            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` удалено из списка исключений.", message_thread_id=STOCK_TOPIC_ID)
         else:
-            topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=topic_id)
+            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=STOCK_TOPIC_ID)
     except IndexError:
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=topic_id)
-
-@bot.message_handler(commands=['check_sku'])
-def handle_check_sku(message):
-    try:
-        sku_to_check = message.text.split(' ', 1)[1].strip()
-        products = get_products_from_baselinker()
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        if not products:
-            bot.send_message(message.chat.id, "Не удалось получить данные о товарах.", message_thread_id=topic_id)
-            return
-
-        found_product = None
-        for product_id, info in products.items():
-            if info.get('sku', '').lower() == sku_to_check.lower():
-                found_product = info
-                break
-        
-        if found_product:
-            total_stock = sum(int(stock) for stock in found_product.get('stock', {}).values())
-            bot.send_message(
-                message.chat.id,
-                f"Остаток по SKU `{sku_to_check}`: **{total_stock}**",
-                parse_mode='Markdown',
-                message_thread_id=topic_id
-            )
-        else:
-            bot.send_message(
-                message.chat.id,
-                f"Товар с SKU `{sku_to_check}` не найден.",
-                parse_mode='Markdown',
-                message_thread_id=topic_id
-            )
-    except IndexError:
-        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else TELEGRAM_TOPIC_ID
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU для поиска. Пример: `/check_sku LS-4745HAK`", message_thread_id=topic_id)
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=STOCK_TOPIC_ID)
 
 @bot.message_handler(commands=['get_id'])
 def handle_get_id(message):
@@ -420,241 +407,12 @@ def handle_get_id(message):
     else:
         bot.reply_to(message, "Чтобы узнать ID топика, ответьте этой командой на любое сообщение в топике.")
 
-def get_courier_tracking_statuses_from_baselinker():
-    api_url = "https://api.baselinker.com/connector.php"
-    headers = {'X-BLToken': BASELINKER_API_TOKEN}
-    payload = {
-        "method": "getCourierTrackingStatuses",
-        "parameters": json.dumps({"courier_code": "all"})
-    }
-    
-    try:
-        response = requests.post(api_url, headers=headers, data=payload)
-        response.raise_for_status()
-        data = response.json()
-        
-        if data.get("status") == "SUCCESS":
-            return data.get("couriers", {})
-        return {}
-    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
-        print(f"Failed to get courier tracking statuses: {e}")
-        return {}
-
-def get_all_deliveries_for_last_n_days(days, courier_tracking_statuses):
-    api_url = "https://api.baselinker.com/connector.php"
-    headers = {'X-BLToken': BASELINKER_API_TOKEN}
-    payload = {
-        "method": "getOrders",
-        "parameters": json.dumps({
-            "date_from": int(time.time()) - (86400 * days),
-            "get_unconfirmed_orders": True,
-            "get_packages": True
-        })
-    }
-    
-    deliveries_list = []
-    
-    try:
-        response = requests.post(api_url, headers=headers, data=payload)
-        response.raise_for_status()
-        orders_data = response.json()
-        
-        if orders_data.get("status") != "SUCCESS":
-            print(f"BaseLinker API returned a non-success status: {orders_data}")
-            return []
-            
-        for order in orders_data.get("orders", []):
-            order_id = order.get('order_id')
-            
-            packages = order.get('packages', [])
-            for package in packages:
-                tracking_status_id = package.get('tracking_status')
-                courier_code = package.get('courier_code')
-                
-                status_name = "Неизвестный статус"
-                if courier_code in courier_tracking_statuses and str(tracking_status_id) in courier_tracking_statuses[courier_code]:
-                    status_name = courier_tracking_statuses[courier_code][str(tracking_status_id)].get('name', 'Неизвестный статус')
-                
-                latest_update_timestamp = package.get('last_tracking_update_date', 0)
-                latest_update = datetime.fromtimestamp(latest_update_timestamp).strftime('%Y-%m-%d %H:%M:%S')
-                
-                deliveries_list.append({
-                    'order_id': order_id, 
-                    'status_name': status_name, 
-                    'last_update': latest_update
-                })
-        
-        return deliveries_list
-    except requests.exceptions.HTTPError as e:
-        print(f"HTTP Error: {e.response.status_code} - {e.response.text}")
-        return []
-    except requests.exceptions.RequestException as e:
-        print(f"Network Error: {e}")
-        return []
-    except json.JSONDecodeError:
-        print("Failed to decode JSON response.")
-        print(f"Response text: {response.text}")
-        return []
-
-# --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
-def scheduled_stock_checker():
-    notified_products = set()
-    while True:
-        print(f"[{time.ctime()}] Starting scheduled stock check.")
-        if TELEGRAM_CHAT_ID:
-            products = get_products_from_baselinker()
-            if products:
-                low_stock_items = {
-                    product_id for product_id, info in products.items() 
-                    if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
-                }
-
-                new_low_stock = low_stock_items - notified_products
-                
-                if new_low_stock:
-                    message = f"🔥 *Низкий остаток товара!* 🔥\n\nСледующие товары требуют внимания (Остаток <= {STOCK_THRESHOLD}):\n\n"
-                    
-                    for product_id in new_low_stock:
-                        info = products.get(product_id)
-                        total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
-                        message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
-                    
-                    try:
-                        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
-                        notified_products.update(new_low_stock)
-                    except Exception as e:
-                        print(f"Failed to send Telegram message in scheduled check: {e}")
-                else:
-                    print("No new low-stock items found.")
-        else:
-            print("TELEGRAM_CHAT_ID is not set. Scheduled stock check skipped.")
-        
-        time.sleep(CHECK_INTERVAL)
-
-def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, topic_id, message_id=None, send_full_report=False):
-    api_url = "https://api.baselinker.com/connector.php"
-    headers = {'X-BLToken': BASELINKER_API_TOKEN}
-    payload = {
-        "method": "getOrders",
-        "parameters": json.dumps({
-            "date_from": int(time.time()) - (86400 * 14),
-            "get_unconfirmed_orders": True,
-            "get_packages": True
-        })
-    }
-    
-    try:
-        response = requests.post(api_url, headers=headers, data=payload)
-        response.raise_for_status()
-        orders_data = response.json()
-        
-        if orders_data.get("status") != "SUCCESS":
-            return
-            
-        problem_orders = []
-        now = datetime.now()
-        delay_threshold = timedelta(days=DELIVERY_DELAY_DAYS)
-
-        for order in orders_data.get("orders", []):
-            order_id = order.get('order_id')
-            
-            packages = order.get('packages', [])
-            for package in packages:
-                tracking_status_id = package.get('tracking_status')
-                courier_code = package.get('courier_code')
-                
-                status_name = "Неизвестный статус"
-                if courier_code in courier_tracking_statuses and str(tracking_status_id) in courier_tracking_statuses[courier_code]:
-                    status_name = courier_tracking_statuses[courier_code][str(tracking_status_id)].get('name', 'Неизвестный статус')
-                
-                is_problem = "error" in status_name.lower() or "return" in status_name.lower() or "неудач" in status_name.lower()
-                is_delivered = "delivered" in status_name.lower() or "dostarczono" in status_name.lower() or "доставлен" in status_name.lower()
-                
-                latest_update_timestamp = package.get('last_tracking_update_date', 0)
-                
-                is_delayed = False
-                if latest_update_timestamp:
-                    latest_update = datetime.fromtimestamp(latest_update_timestamp)
-                    is_delayed = (now - latest_update) > delay_threshold
-
-                if (is_problem or is_delayed) and not is_delivered and order_id not in notified_orders:
-                    problem_orders.append({
-                        'order_id': order_id, 
-                        'status_name': status_name, 
-                        'is_delayed': is_delayed,
-                        'is_problem_status': is_problem
-                    })
-                    notified_orders.add(order_id)
-        
-        if problem_orders:
-            message = "⚠️ **Обнаружены проблемы с доставкой!** ⚠️\n\n"
-            for p in problem_orders:
-                message += f"Заказ: `{p['order_id']}`\n"
-                message += f"Статус: `{p['status_name']}`\n"
-                if p['is_delayed']:
-                    message += f"❗ **Задержка** (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)\n"
-                message += "\n"
-            
-            if message_id is None:
-                bot.send_message(
-                    chat_id,
-                    message,
-                    parse_mode='Markdown',
-                    reply_markup=create_go_back_markup(),
-                    message_thread_id=topic_id
-                )
-            else:
-                bot.edit_message_text(
-                    message,
-                    chat_id,
-                    message_id,
-                    parse_mode='Markdown',
-                    reply_markup=create_go_back_markup(),
-                )
-        elif send_full_report:
-            if message_id is None:
-                 bot.send_message(
-                    chat_id,
-                    "✅ **Проблем с доставкой не найдено.**",
-                    parse_mode='Markdown',
-                    reply_markup=create_go_back_markup(),
-                    message_thread_id=topic_id
-                )
-            else:
-                bot.edit_message_text(
-                    "✅ **Проблем с доставкой не найдено.**",
-                    chat_id,
-                    message_id,
-                    parse_mode='Markdown',
-                    reply_markup=create_go_back_markup(),
-                )
-    except requests.exceptions.RequestException as e:
-        print(f"Network Error during delivery check: {e}")
-    except json.JSONDecodeError:
-        print("Failed to decode JSON response for orders.")
-    except Exception as e:
-        print(f"An unexpected error occurred during delivery check: {e}")
-
-
-def scheduled_delivery_checker():
-    notified_orders = set()
-    while True:
-        print(f"[{time.ctime()}] Starting scheduled delivery check.")
-        if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
-            courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-            check_delivery_issues(notified_orders, courier_tracking_statuses, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID)
-        else:
-            print("TELEGRAM_CHAT_ID or DELIVERY_TOPIC_ID is not set. Scheduled delivery check skipped.")
-        time.sleep(DELIVERY_CHECK_INTERVAL)
-
+# --- ФУНКЦИЯ ДЛЯ УСТАНОВКИ КОМАНД ---
 def set_bot_commands(message):
     commands = [
         telebot.types.BotCommand("/start", "Показать кнопки с командами"),
         telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
         telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
-        telebot.types.BotCommand("/check_delivery", "Проверить задержки и ошибки доставки"),
-        telebot.types.BotCommand("/deliveries_7_days", "Показать все доставки за 7 дней"),
-        telebot.types.BotCommand("/check_sku", "Проверить остаток товара по SKU"),
         telebot.types.BotCommand("/excluded", "Показать список исключений"),
         telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
         telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
@@ -665,15 +423,15 @@ def set_bot_commands(message):
     except Exception as e:
         print(f"Failed to set bot commands: {e}")
 
-
+# --- ТОЧКА ВХОДА В ПРОГРАММУ ---
 if __name__ == '__main__':
     stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
     stock_checker_thread.daemon = True
     stock_checker_thread.start()
-    
+
     delivery_checker_thread = threading.Thread(target=scheduled_delivery_checker)
     delivery_checker_thread.daemon = True
     delivery_checker_thread.start()
-    
+
     print("Bot started and is now listening for commands. Scheduled checkers are also running.")
     bot.polling(none_stop=True)
