@@ -193,7 +193,7 @@ def handle_check_delivery(message):
     target_chat_id = message.chat.id
     target_topic_id = message.message_thread_id
     
-    bot.send_message(
+    loading_message = bot.send_message(
         target_chat_id,
         "⏱️ Запускаю проверку статусов доставки...",
         message_thread_id=target_topic_id
@@ -202,7 +202,7 @@ def handle_check_delivery(message):
     notified_orders = set()
     courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
     
-    check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, send_full_report=True)
+    check_delivery_issues(notified_orders, courier_tracking_statuses, target_chat_id, target_topic_id, loading_message.message_id, send_full_report=True)
     
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "check_delivery_callback"])
 def handle_callback_query(call):
@@ -258,7 +258,7 @@ def handle_callback_query(call):
         )
         notified_orders = set()
         courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
-        check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, send_full_report=True)
+        check_delivery_issues(notified_orders, courier_tracking_statuses, call.message.chat.id, call.message.message_thread_id, loading_message.message_id, send_full_report=True)
 
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
@@ -387,7 +387,7 @@ def scheduled_stock_checker():
         
         time.sleep(CHECK_INTERVAL)
 
-def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, topic_id, send_full_report=False):
+def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, topic_id, message_id=None, send_full_report=False):
     api_url = "https://api.baselinker.com/connector.php"
     headers = {'X-BLToken': BASELINKER_API_TOKEN}
     payload = {
@@ -452,21 +452,41 @@ def check_delivery_issues(notified_orders, courier_tracking_statuses, chat_id, t
                     message += f"❗ **Задержка** (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)\n"
                 message += "\n"
             
-            bot.send_message(
-                chat_id,
-                message,
-                parse_mode='Markdown',
-                reply_markup=create_go_back_markup(),
-                message_thread_id=topic_id
-            )
+            # Send new message if no message_id is provided (e.g., scheduled check)
+            if message_id is None:
+                bot.send_message(
+                    chat_id,
+                    message,
+                    parse_mode='Markdown',
+                    reply_markup=create_go_back_markup(),
+                    message_thread_id=topic_id
+                )
+            # Edit existing message if message_id is provided (e.g., manual check)
+            else:
+                bot.edit_message_text(
+                    message,
+                    chat_id,
+                    message_id,
+                    parse_mode='Markdown',
+                    reply_markup=create_go_back_markup(),
+                )
         elif send_full_report:
-            bot.edit_message_text(
-                "✅ **Проблем с доставкой не найдено.**",
-                chat_id,
-                loading_message.message_id, # This is not defined here. Let's fix this.
-                parse_mode='Markdown',
-                reply_markup=create_go_back_markup(),
-            )
+            if message_id is None:
+                 bot.send_message(
+                    chat_id,
+                    "✅ **Проблем с доставкой не найдено.**",
+                    parse_mode='Markdown',
+                    reply_markup=create_go_back_markup(),
+                    message_thread_id=topic_id
+                )
+            else:
+                bot.edit_message_text(
+                    "✅ **Проблем с доставкой не найдено.**",
+                    chat_id,
+                    message_id,
+                    parse_mode='Markdown',
+                    reply_markup=create_go_back_markup(),
+                )
     except requests.exceptions.RequestException as e:
         print(f"Network Error during delivery check: {e}")
     except json.JSONDecodeError:
