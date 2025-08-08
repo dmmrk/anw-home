@@ -13,6 +13,7 @@ load_dotenv()
 BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+# Важно: TELEGRAM_TOPIC_ID не используется, используем DELIVERY_TOPIC_ID и STOCK_TOPIC_ID
 DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 STOCK_TOPIC_ID = os.environ.get('STOCK_TOPIC_ID')
 
@@ -22,8 +23,8 @@ if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY
 
 INVENTORY_ID = "35062"  
 STOCK_THRESHOLD = 10  
-CHECK_INTERVAL_STOCK = 3600 # 1 час
-CHECK_INTERVAL_DELIVERY = 86400 # 24 часа
+CHECK_INTERVAL_STOCK = 3600  # 1 час
+CHECK_INTERVAL_DELIVERY = 86400  # 24 часа
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
@@ -71,27 +72,31 @@ def call_baselinker_api(method, parameters=None):
 def create_main_menu_markup():
     """Создает главную инлайн-клавиатуру."""
     markup = telebot.types.InlineKeyboardMarkup()
-    markup.add(
-        telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
-        telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
+    markup.row(
+        telebot.types.InlineKeyboardButton("📦 Проверка доставок", callback_data="delivery_check"),
+        telebot.types.InlineKeyboardButton("⏱️ Доставки за 3 дня", callback_data="deliveries_last_3_days")
     )
-    markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
-    markup.add(telebot.types.InlineKeyboardButton("Проверка доставок", callback_data="delivery_check"))
-    markup.add(telebot.types.InlineKeyboardButton("Доставки за 3 дня", callback_data="deliveries_last_3_days"))
+    markup.row(
+        telebot.types.InlineKeyboardButton("🛒 Товары в наличии", callback_data="products_in_stock"),
+        telebot.types.InlineKeyboardButton("🔥 Товары <10", callback_data="low_stock")
+    )
+    markup.row(
+        telebot.types.InlineKeyboardButton("📜 Список исключений", callback_data="excluded_skus")
+    )
     return markup
 
 def create_go_back_markup():
     """Создает кнопку 'Главное меню'."""
     markup = telebot.types.InlineKeyboardMarkup()
-    markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
+    markup.add(telebot.types.InlineKeyboardButton("🔙 Главное меню", callback_data="main_menu"))
     return markup
 
 def create_excluded_list_markup():
     """Создает кнопки для управления списком исключений."""
     markup = telebot.types.InlineKeyboardMarkup()
-    markup.add(telebot.types.InlineKeyboardButton("Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
-    markup.add(telebot.types.InlineKeyboardButton("Удалить SKU", switch_inline_query_current_chat='/include_sku '))
-    markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
+    markup.add(telebot.types.InlineKeyboardButton("➕ Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
+    markup.add(telebot.types.InlineKeyboardButton("➖ Удалить SKU", switch_inline_query_current_chat='/include_sku '))
+    markup.add(telebot.types.InlineKeyboardButton("🔙 Главное меню", callback_data="main_menu"))
     return markup
 
 def get_products_from_baselinker():
@@ -142,7 +147,7 @@ def get_formatted_products(products, threshold=None, in_stock_only=False):
 
 def get_formatted_excluded_skus():
     """Форматирует список исключений."""
-    message = "*Список исключений:*\n\n"
+    message = "*📜 Список исключений:*\n\n"
     if not excluded_skus:
         message += "Список исключений пуст."
     else:
@@ -158,7 +163,6 @@ def get_formatted_excluded_skus():
 def get_delivery_tracking_numbers(days=14):
     """
     Получает номера отслеживания для всех заказов за последние N дней.
-    Приоритет: сначала массив 'packages', затем 'delivery_package_nr'.
     """
     date_from = int(time.time()) - (86400 * days)
     parameters = {
@@ -169,7 +173,7 @@ def get_delivery_tracking_numbers(days=14):
     response = call_baselinker_api('getOrders', parameters)
     
     if not response or response.get('status') != 'SUCCESS':
-        return {}
+        return None
 
     tracking_data = {}
     for order in response.get('orders', []):
@@ -224,6 +228,8 @@ def check_delivery_issues(days):
     print(f"[{time.ctime()}] Starting scheduled delivery check.")
     
     tracking_data = get_delivery_tracking_numbers(days=days)
+    if tracking_data is None:
+        return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
     if not tracking_data:
         return f"📦 За последние {days} дней нет доставок."
 
@@ -252,7 +258,7 @@ def check_delivery_issues(days):
         if status_descriptions and courier_code in status_descriptions and str(status_code) in status_descriptions[courier_code]:
             status_text = status_descriptions[courier_code][str(status_code)]
 
-        # Коды ошибок, которые мы считаем проблемными
+        # Коды ошибок, которые мы считаем проблемными (взяты из документации Baselinker)
         problem_codes = [40, 50, 60] 
         if status_code in problem_codes or delivery_delay:
             issue_deliveries.append({
@@ -280,6 +286,8 @@ def get_delivery_list(days):
     Получает полный список доставок за N дней с их статусами.
     """
     tracking_data = get_delivery_tracking_numbers(days=days)
+    if tracking_data is None:
+        return "🚨 *Ошибка API:* Не удалось получить список доставок. Проверьте ваш API-токен."
     if not tracking_data:
         return f"📦 За последние {days} дней нет доставок."
 
@@ -369,12 +377,8 @@ def scheduled_delivery_checker():
 def send_welcome(message):
     set_bot_commands(message)
     
-    message_text = (
-        "Привет!\n\n"
-        "Выберите одну из опций ниже:"
-    )
-
-    # Определяем topic_id, если сообщение пришло из топика, иначе None
+    message_text = "Привет! 👋\n\nВыберите одну из опций ниже:"
+    
     topic_id_to_send = None
     if message.chat.type in ['group', 'supergroup'] and message.message_thread_id:
         topic_id_to_send = message.message_thread_id
@@ -416,7 +420,7 @@ def handle_excluded_skus_command(message):
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
-            "Привет!\n\nВыберите одну из опций ниже:",
+            "Привет! 👋\n\nВыберите одну из опций ниже:",
             call.message.chat.id,
             call.message.message_id,
             reply_markup=create_main_menu_markup()
@@ -504,6 +508,7 @@ def set_bot_commands(message):
 
 # --- ТОЧКА ВХОДА В ПРОГРАММУ ---
 if __name__ == '__main__':
+    # Запуск фоновых задач в отдельных потоках
     stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
     stock_checker_thread.daemon = True
     stock_checker_thread.start()
