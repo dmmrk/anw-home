@@ -9,12 +9,12 @@ from datetime import datetime, timedelta
 # --- НАСТРОЙКИ ---
 BASELINKER_API_TOKEN = os.environ.get('BASELINER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID') # Эта переменная теперь не обязательна для запуска
 TELEGRAM_TOPIC_ID = os.environ.get('TELEGRAM_TOPIC_ID')
 DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 
-if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID]):
-    print("FATAL ERROR: One or more environment variables are not set.")
+if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN]):
+    print("FATAL ERROR: One or more critical environment variables are not set.")
     exit()
 
 INVENTORY_ID = "35062"
@@ -159,11 +159,12 @@ def send_welcome(message):
     )
     
     try:
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
         bot.send_message(
             message.chat.id,
             message_text,
             reply_markup=create_main_menu_markup(),
-            message_thread_id=TELEGRAM_TOPIC_ID
+            message_thread_id=topic_id
         )
     except Exception as e:
         print(f"Failed to send message: {e}")
@@ -175,7 +176,8 @@ def handle_in_stock(message):
         response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
     else:
         response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=topic_id)
 
 @bot.message_handler(commands=['low_stock'])
 def handle_low_stock(message):
@@ -184,12 +186,14 @@ def handle_low_stock(message):
         response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
     else:
         response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=topic_id)
 
 @bot.message_handler(commands=['excluded'])
 def handle_excluded_skus_command(message):
     response_message = get_formatted_excluded_skus()
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=topic_id)
 
 @bot.message_handler(commands=['check_delivery'])
 def handle_check_delivery(message):
@@ -348,9 +352,11 @@ def handle_exclude_sku(message):
     try:
         sku_to_exclude = message.text.split(' ', 1)[1].strip()
         excluded_skus.add(sku_to_exclude)
-        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=topic_id)
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HAK`", message_thread_id=TELEGRAM_TOPIC_ID)
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HAK`", message_thread_id=topic_id)
 
 @bot.message_handler(commands=['include_sku'])
 def handle_include_sku(message):
@@ -358,19 +364,23 @@ def handle_include_sku(message):
         sku_to_include = message.text.split(' ', 1)[1].strip()
         if sku_to_include in excluded_skus:
             excluded_skus.remove(sku_to_include)
-            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` удалено из списка исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
+            topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` удалено из списка исключений.", message_thread_id=topic_id)
         else:
-            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
+            topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+            bot.send_message(message.chat.id, f"SKU `{sku_to_include}` не было в списке исключений.", message_thread_id=topic_id)
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=TELEGRAM_TOPIC_ID)
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно вернуть в отчеты. Пример: `/include_sku LS-4745HAK`", message_thread_id=topic_id)
 
 @bot.message_handler(commands=['check_sku'])
 def handle_check_sku(message):
     try:
         sku_to_check = message.text.split(' ', 1)[1].strip()
         products = get_products_from_baselinker()
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
         if not products:
-            bot.send_message(message.chat.id, "Не удалось получить данные о товарах.", message_thread_id=message.message_thread_id)
+            bot.send_message(message.chat.id, "Не удалось получить данные о товарах.", message_thread_id=topic_id)
             return
 
         found_product = None
@@ -385,17 +395,18 @@ def handle_check_sku(message):
                 message.chat.id,
                 f"Остаток по SKU `{sku_to_check}`: **{total_stock}**",
                 parse_mode='Markdown',
-                message_thread_id=message.message_thread_id
+                message_thread_id=topic_id
             )
         else:
             bot.send_message(
                 message.chat.id,
                 f"Товар с SKU `{sku_to_check}` не найден.",
                 parse_mode='Markdown',
-                message_thread_id=message.message_thread_id
+                message_thread_id=topic_id
             )
     except IndexError:
-        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU для поиска. Пример: `/check_sku LS-4745HAK`", message_thread_id=message.message_thread_id)
+        topic_id = message.message_thread_id if message.chat.type in ['group', 'supergroup'] else None
+        bot.send_message(message.chat.id, "Пожалуйста, укажите SKU для поиска. Пример: `/check_sku LS-4745HAK`", message_thread_id=topic_id)
 
 @bot.message_handler(commands=['get_id'])
 def handle_get_id(message):
@@ -489,30 +500,33 @@ def scheduled_stock_checker():
     notified_products = set()
     while True:
         print(f"[{time.ctime()}] Starting scheduled stock check.")
-        products = get_products_from_baselinker()
-        if products:
-            low_stock_items = {
-                product_id for product_id, info in products.items() 
-                if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
-            }
+        if TELEGRAM_CHAT_ID:
+            products = get_products_from_baselinker()
+            if products:
+                low_stock_items = {
+                    product_id for product_id, info in products.items() 
+                    if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
+                }
 
-            new_low_stock = low_stock_items - notified_products
-            
-            if new_low_stock:
-                message = f"🔥 *Низкий остаток товара!* 🔥\n\nСледующие товары требуют внимания (Остаток <= {STOCK_THRESHOLD}):\n\n"
+                new_low_stock = low_stock_items - notified_products
                 
-                for product_id in new_low_stock:
-                    info = products.get(product_id)
-                    total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
-                    message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
-                
-                try:
-                    bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
-                    notified_products.update(new_low_stock)
-                except Exception as e:
-                    print(f"Failed to send Telegram message in scheduled check: {e}")
-            else:
-                print("No new low-stock items found.")
+                if new_low_stock:
+                    message = f"🔥 *Низкий остаток товара!* 🔥\n\nСледующие товары требуют внимания (Остаток <= {STOCK_THRESHOLD}):\n\n"
+                    
+                    for product_id in new_low_stock:
+                        info = products.get(product_id)
+                        total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
+                        message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
+                    
+                    try:
+                        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+                        notified_products.update(new_low_stock)
+                    except Exception as e:
+                        print(f"Failed to send Telegram message in scheduled check: {e}")
+                else:
+                    print("No new low-stock items found.")
+        else:
+            print("TELEGRAM_CHAT_ID is not set. Scheduled stock check skipped.")
         
         time.sleep(CHECK_INTERVAL)
 
@@ -628,6 +642,8 @@ def scheduled_delivery_checker():
         if TELEGRAM_CHAT_ID and DELIVERY_TOPIC_ID:
             courier_tracking_statuses = get_courier_tracking_statuses_from_baselinker()
             check_delivery_issues(notified_orders, courier_tracking_statuses, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID)
+        else:
+            print("TELEGRAM_CHAT_ID or DELIVERY_TOPIC_ID is not set. Scheduled delivery check skipped.")
         time.sleep(DELIVERY_CHECK_INTERVAL)
 
 def set_bot_commands(message):
