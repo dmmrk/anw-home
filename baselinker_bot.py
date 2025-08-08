@@ -25,8 +25,7 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 excluded_skus = set()
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
-
-def create_main_markup():
+def create_main_menu_markup():
     """Creates the main inline keyboard with action buttons."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(
@@ -34,6 +33,19 @@ def create_main_markup():
         telebot.types.InlineKeyboardButton("Товары <10", callback_data="low_stock")
     )
     markup.add(telebot.types.InlineKeyboardButton("Список исключений", callback_data="excluded_skus"))
+    return markup
+
+def create_go_back_markup():
+    """Creates a single 'Главное меню' button."""
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
+    return markup
+
+def create_excluded_list_markup():
+    """Creates a single 'Главное меню' button and exclusion buttons."""
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(telebot.types.InlineKeyboardButton("Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
+    markup.add(telebot.types.InlineKeyboardButton("Удалить SKU", switch_inline_query_current_chat='/include_sku '))
     return markup
 
 def get_products_from_baselinker():
@@ -109,7 +121,7 @@ def get_formatted_excluded_skus():
         for sku in sorted(list(excluded_skus)):
             message += f"- `{sku}`\n"
     
-    message += "\nЧтобы добавить или удалить SKU, используйте команды:\n"
+    message += "\nЧтобы добавить или удалить SKU, нажмите на кнопку ниже или используйте команды:\n"
     message += "`/exclude_sku <название_SKU>`\n"
     message += "`/include_sku <название_SKU>`"
     return message
@@ -125,11 +137,10 @@ def send_welcome(message):
     )
     
     try:
-        # Отправляем и сразу закрепляем сообщение с кнопками
         welcome_message = bot.send_message(
             message.chat.id,
             message_text,
-            reply_markup=create_main_markup(),
+            reply_markup=create_main_menu_markup(),
             message_thread_id=TELEGRAM_TOPIC_ID
         )
         bot.pin_chat_message(
@@ -147,7 +158,7 @@ def handle_in_stock(message):
         response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
     else:
         response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_main_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
 
 @bot.message_handler(commands=['low_stock'])
 def handle_low_stock(message):
@@ -156,18 +167,23 @@ def handle_low_stock(message):
         response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
     else:
         response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_main_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
 
 @bot.message_handler(commands=['excluded'])
 def handle_excluded_skus_command(message):
     response_message = get_formatted_excluded_skus()
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_main_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+    bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
 
-@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus"])
+@bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
-    # Удаляем сообщение с кнопкой, на которую нажали, чтобы не засорять чат
-    bot.delete_message(call.message.chat.id, call.message.message_id)
+    if call.data == "main_menu":
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+        send_welcome(call.message)
+        return
 
+    # Отправляем "Загружаю...", чтобы пользователь видел, что команда принята
+    loading_message = bot.send_message(call.message.chat.id, "⏱️ Загружаю...", message_thread_id=TELEGRAM_TOPIC_ID)
+    
     products = get_products_from_baselinker()
     
     if call.data == "products_in_stock":
@@ -175,30 +191,43 @@ def handle_callback_query(call):
             response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
         else:
             response_message = "Не удалось получить список товаров."
+        bot.edit_message_text(
+            response_message,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown',
+            reply_markup=create_go_back_markup()
+        )
     
     elif call.data == "low_stock":
         if products:
             response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
         else:
             response_message = "Не удалось получить список товаров."
+        bot.edit_message_text(
+            response_message,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown',
+            reply_markup=create_go_back_markup()
+        )
     
     elif call.data == "excluded_skus":
         response_message = get_formatted_excluded_skus()
-
-    bot.send_message(
-        call.message.chat.id,
-        response_message,
-        parse_mode='Markdown',
-        reply_markup=create_main_markup(), # Добавляем кнопки к каждому ответу
-        message_thread_id=TELEGRAM_TOPIC_ID
-    )
+        bot.edit_message_text(
+            response_message,
+            loading_message.chat.id,
+            loading_message.message_id,
+            parse_mode='Markdown',
+            reply_markup=create_excluded_list_markup()
+        )
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
     try:
         sku_to_exclude = message.text.split(' ', 1)[1].strip()
         excluded_skus.add(sku_to_exclude)
-        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений. Оно больше не будет отображаться в отчетах.", message_thread_id=TELEGRAM_TOPIC_ID)
+        bot.send_message(message.chat.id, f"SKU `{sku_to_exclude}` добавлено в список исключений.", message_thread_id=TELEGRAM_TOPIC_ID)
     except IndexError:
         bot.send_message(message.chat.id, "Пожалуйста, укажите SKU, которое нужно исключить. Пример: `/exclude_sku LS-4745HA`", message_thread_id=TELEGRAM_TOPIC_ID)
 
@@ -264,7 +293,7 @@ def scheduled_checker():
                     message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
                 
                 try:
-                    bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_main_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
+                    bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
                     notified_products = low_stock_items
                 except Exception as e:
                     print(f"Failed to send Telegram message in scheduled check: {e}")
