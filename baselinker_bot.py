@@ -11,9 +11,9 @@ BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
 TELEGRAM_TOPIC_ID = os.environ.get('TELEGRAM_TOPIC_ID')
-DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID') # НОВАЯ ПЕРЕМЕННАЯ
+DELIVERY_TOPIC_ID = os.environ.get('DELIVERY_TOPIC_ID')
 
-if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DELIVERY_TOPIC_ID]):
+if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID]):
     print("FATAL ERROR: One or more environment variables are not set.")
     exit()
 
@@ -192,7 +192,7 @@ def handle_check_delivery(message):
     bot.send_message(
         message.chat.id,
         "⏱️ Запускаю проверку статусов доставки...",
-        message_thread_id=DELIVERY_TOPIC_ID # ОТПРАВЛЯЕТ В НОВЫЙ ТОПИК
+        message_thread_id=DELIVERY_TOPIC_ID
     )
     notified_orders = set()
     check_delivery_issues(notified_orders, send_full_report=True)
@@ -363,6 +363,8 @@ def check_delivery_issues(notified_orders, send_full_report=False):
                     problem_orders.append({'order_id': order_id, 'type': 'delay'})
                     notified_orders.add(order_id)
 
+        target_topic_id = DELIVERY_TOPIC_ID if DELIVERY_TOPIC_ID else TELEGRAM_TOPIC_ID
+        
         if problem_orders:
             message = "⚠️ **Обнаружены проблемы с доставкой!** ⚠️\n\n"
             for p in problem_orders:
@@ -376,7 +378,7 @@ def check_delivery_issues(notified_orders, send_full_report=False):
                 message,
                 parse_mode='Markdown',
                 reply_markup=create_go_back_markup(),
-                message_thread_id=DELIVERY_TOPIC_ID # ОТПРАВЛЯЕТ В НОВЫЙ ТОПИК
+                message_thread_id=target_topic_id
             )
         elif send_full_report:
             bot.send_message(
@@ -384,7 +386,7 @@ def check_delivery_issues(notified_orders, send_full_report=False):
                 "✅ **Проблем с доставкой не найдено.**",
                 parse_mode='Markdown',
                 reply_markup=create_go_back_markup(),
-                message_thread_id=DELIVERY_TOPIC_ID # ОТПРАВЛЯЕТ В НОВЫЙ ТОПИК
+                message_thread_id=target_topic_id
             )
     except requests.exceptions.RequestException as e:
         print(f"Network Error during delivery check: {e}")
@@ -406,6 +408,26 @@ def set_bot_commands(message):
         telebot.types.BotCommand("/start", "Показать кнопки с командами"),
         telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
         telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
-        telebot.
-        ]
-        
+        telebot.types.BotCommand("/excluded", "Показать список исключений"),
+        telebot.types.BotCommand("/check_delivery", "Проверить задержки и ошибки доставки"),
+        telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
+        telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
+        telebot.types.BotCommand("/get_id", "Получить ID топика"),
+    ]
+    try:
+        bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
+    except Exception as e:
+        print(f"Failed to set bot commands: {e}")
+
+
+if __name__ == '__main__':
+    stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
+    stock_checker_thread.daemon = True
+    stock_checker_thread.start()
+    
+    delivery_checker_thread = threading.Thread(target=scheduled_delivery_checker)
+    delivery_checker_thread.daemon = True
+    delivery_checker_thread.start()
+    
+    print("Bot started and is now listening for commands. Scheduled checkers are also running.")
+    bot.polling(none_stop=True)
