@@ -407,3 +407,5 @@ def set_bot_commands(message):
         telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
         telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
         telebot.
+        ]
+        
