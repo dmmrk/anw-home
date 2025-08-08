@@ -42,10 +42,11 @@ def create_go_back_markup():
     return markup
 
 def create_excluded_list_markup():
-    """Creates a single 'Главное меню' button and exclusion buttons."""
+    """Creates a 'Главное меню' button and exclusion buttons."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(telebot.types.InlineKeyboardButton("Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
     markup.add(telebot.types.InlineKeyboardButton("Удалить SKU", switch_inline_query_current_chat='/include_sku '))
+    markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
     return markup
 
 def get_products_from_baselinker():
@@ -135,7 +136,6 @@ def send_welcome(message):
     )
     
     try:
-        # Убрал автоматическое закрепление.
         bot.send_message(
             message.chat.id,
             message_text,
