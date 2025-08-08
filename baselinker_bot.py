@@ -122,8 +122,6 @@ def get_formatted_excluded_skus():
             message += f"- `{sku}`\n"
     
     message += "\nЧтобы добавить или удалить SKU, нажмите на кнопку ниже или используйте команды:\n"
-    message += "`/exclude_sku <название_SKU>`\n"
-    message += "`/include_sku <название_SKU>`"
     return message
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
@@ -137,19 +135,15 @@ def send_welcome(message):
     )
     
     try:
-        welcome_message = bot.send_message(
+        # Убрал автоматическое закрепление.
+        bot.send_message(
             message.chat.id,
             message_text,
             reply_markup=create_main_menu_markup(),
             message_thread_id=TELEGRAM_TOPIC_ID
         )
-        bot.pin_chat_message(
-            welcome_message.chat.id,
-            welcome_message.message_id,
-            disable_notification=True
-        )
     except Exception as e:
-        print(f"Failed to send or pin message: {e}")
+        print(f"Failed to send message: {e}")
 
 @bot.message_handler(commands=['in_stock'])
 def handle_in_stock(message):
@@ -177,12 +171,20 @@ def handle_excluded_skus_command(message):
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
     if call.data == "main_menu":
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-        send_welcome(call.message)
+        bot.edit_message_text(
+            "Привет! Я бот для проверки остатков в BaseLinker.\n\n"
+            "Выберите одну из опций ниже:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=create_main_menu_markup()
+        )
         return
 
-    # Отправляем "Загружаю...", чтобы пользователь видел, что команда принята
-    loading_message = bot.send_message(call.message.chat.id, "⏱️ Загружаю...", message_thread_id=TELEGRAM_TOPIC_ID)
+    loading_message = bot.edit_message_text(
+        "⏱️ Загружаю...",
+        call.message.chat.id,
+        call.message.message_id
+    )
     
     products = get_products_from_baselinker()
     
