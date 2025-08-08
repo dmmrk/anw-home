@@ -4,6 +4,7 @@ import os
 import telebot
 import threading
 import time
+from datetime import datetime, timedelta
 
 # --- НАСТРОЙКИ ---
 BASELINKER_API_TOKEN = os.environ.get('BASELINKER_API_TOKEN')
@@ -15,9 +16,14 @@ if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID]):
     print("FATAL ERROR: One or more environment variables are not set.")
     exit()
 
-INVENTORY_ID = "35062" 
-STOCK_THRESHOLD = 10 
-CHECK_INTERVAL = 3600 # 1 час
+INVENTORY_ID = "35062"
+STOCK_THRESHOLD = 10
+CHECK_INTERVAL = 3600 # 1 час для проверки остатков
+DELIVERY_CHECK_INTERVAL = 3600 # 1 час для проверки доставки
+DELIVERY_DELAY_DAYS = 3 # Количество дней без обновления, которое считается задержкой
+
+# ID статусов доставки, которые считаются проблемными.
+PROBLEM_DELIVERY_STATUS_IDS = [3, 6, 9, 10]
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
@@ -38,12 +44,11 @@ excluded_skus = {
     'LS-4848K', 'LS-515116K', 'LS-4949K', 'LD-4949K', 'ADL-8650GK',
     'ADL-510GK', 'ADL-8050GK', 'ADL-8145GK', 'ADL-7845GK', 'ADL-6049GK',
     'ADL-4545GK', 'LS-5745DK', 'LS-5745K', 'LS-7645K', 'LS-515118K',
-    'HD-5444SK', 'HD-3745SK' # Некоторые SKU повторялись, я их оставил для наглядности
+    'HD-5444SK', 'HD-3745SK'
 }
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 def create_main_menu_markup():
-    """Creates the main inline keyboard with action buttons."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(
         telebot.types.InlineKeyboardButton("Товары в наличии", callback_data="products_in_stock"),
@@ -53,13 +58,11 @@ def create_main_menu_markup():
     return markup
 
 def create_go_back_markup():
-    """Creates a single 'Главное меню' button."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(telebot.types.InlineKeyboardButton("Главное меню", callback_data="main_menu"))
     return markup
 
 def create_excluded_list_markup():
-    """Creates a 'Главное меню' button and exclusion buttons."""
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(telebot.types.InlineKeyboardButton("Добавить SKU", switch_inline_query_current_chat='/exclude_sku '))
     markup.add(telebot.types.InlineKeyboardButton("Удалить SKU", switch_inline_query_current_chat='/include_sku '))
@@ -67,7 +70,6 @@ def create_excluded_list_markup():
     return markup
 
 def get_products_from_baselinker():
-    """Fetches the full product list from Baselinker."""
     api_url = "https://api.baselinker.com/connector.php"
     headers = {'X-BLToken': BASELINKER_API_TOKEN}
     payload = {
@@ -92,7 +94,6 @@ def get_products_from_baselinker():
         return None
 
 def get_formatted_products(products, threshold=None, in_stock_only=False):
-    """Formats a list of products into a simple string with SKU and total stock."""
     if not products:
         return "Не удалось получить данные о товаров."
     
@@ -185,11 +186,21 @@ def handle_excluded_skus_command(message):
     response_message = get_formatted_excluded_skus()
     bot.send_message(message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
 
+@bot.message_handler(commands=['check_delivery'])
+def handle_check_delivery(message):
+    bot.send_message(
+        message.chat.id,
+        "⏱️ Запускаю проверку статусов доставки...",
+        message_thread_id=TELEGRAM_TOPIC_ID
+    )
+    notified_orders = set()
+    check_delivery_issues(notified_orders, send_full_report=True)
+    
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu"])
 def handle_callback_query(call):
     if call.data == "main_menu":
         bot.edit_message_text(
-            "Привет!\n\n"
+            "Привет! \n\n"
             "Выберите одну из опций ниже:",
             call.message.chat.id,
             call.message.message_id,
@@ -273,24 +284,8 @@ def handle_get_id(message):
     else:
         bot.reply_to(message, "Чтобы узнать ID топика, ответьте этой командой на любое сообщение в топике.")
 
-# --- ФУНКЦИЯ ДЛЯ УСТАНОВКИ КОМАНД ---
-def set_bot_commands(message):
-    commands = [
-        telebot.types.BotCommand("/start", "Показать кнопки с командами"),
-        telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
-        telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
-        telebot.types.BotCommand("/excluded", "Показать список исключений"),
-        telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
-        telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
-        telebot.types.BotCommand("/get_id", "Получить ID топика"),
-    ]
-    try:
-        bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
-    except Exception as e:
-        print(f"Failed to set bot commands: {e}")
-
-# --- ФУНКЦИЯ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
-def scheduled_checker():
+# --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
+def scheduled_stock_checker():
     notified_products = set()
     while True:
         print(f"[{time.ctime()}] Starting scheduled stock check.")
@@ -313,7 +308,7 @@ def scheduled_checker():
                 
                 try:
                     bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=TELEGRAM_TOPIC_ID)
-                    notified_products = low_stock_items
+                    notified_products.update(new_low_stock)
                 except Exception as e:
                     print(f"Failed to send Telegram message in scheduled check: {e}")
             else:
@@ -321,10 +316,114 @@ def scheduled_checker():
         
         time.sleep(CHECK_INTERVAL)
 
-if __name__ == '__main__':
-    checker_thread = threading.Thread(target=scheduled_checker)
-    checker_thread.daemon = True
-    checker_thread.start()
+def check_delivery_issues(notified_orders, send_full_report=False):
+    api_url = "https://api.baselinker.com/connector.php"
+    headers = {'X-BLToken': BASELINKER_API_TOKEN}
+    payload = {
+        "method": "getOrders",
+        "parameters": json.dumps({
+            "date_from": int(time.time()) - (86400 * 30), # Проверяем заказы за последние 30 дней
+            "get_unconfirmed_orders": True,
+            "get_packages": True # Запрашиваем информацию о посылках
+        })
+    }
     
-    print("Bot started and is now listening for commands. Scheduled checker is also running.")
+    try:
+        response = requests.post(api_url, headers=headers, data=payload)
+        response.raise_for_status()
+        orders_data = response.json()
+        
+        if orders_data.get("status") != "SUCCESS":
+            return
+            
+        problem_orders = []
+        now = datetime.now()
+        delay_threshold = timedelta(days=DELIVERY_DELAY_DAYS)
+
+        for order in orders_data.get("orders", []):
+            order_id = order.get('order_id')
+            
+            # Проверка на проблемные статусы доставки
+            packages = order.get('packages', [])
+            for package in packages:
+                tracking_status = package.get('tracking_status')
+                if tracking_status in PROBLEM_DELIVERY_STATUS_IDS and order_id not in notified_orders:
+                    problem_orders.append({'order_id': order_id, 'type': 'error'})
+                    notified_orders.add(order_id)
+            
+            # Проверка на задержку (отсутствие обновлений)
+            if packages:
+                latest_update = max(
+                    datetime.fromtimestamp(package.get('last_tracking_update_date', 0))
+                    for package in packages if package.get('last_tracking_update_date')
+                )
+                if (now - latest_update) > delay_threshold and order_id not in notified_orders:
+                    problem_orders.append({'order_id': order_id, 'type': 'delay'})
+                    notified_orders.add(order_id)
+
+        if problem_orders:
+            message = "⚠️ **Обнаружены проблемы с доставкой!** ⚠️\n\n"
+            for p in problem_orders:
+                if p['type'] == 'error':
+                    message += f"Заказ: `{p['order_id']}` - Статус: **Ошибка доставки**\n"
+                elif p['type'] == 'delay':
+                    message += f"Заказ: `{p['order_id']}` - Статус: **Задержка (нет обновлений > {DELIVERY_DELAY_DAYS} дн.)**\n"
+            
+            bot.send_message(
+                TELEGRAM_CHAT_ID,
+                message,
+                parse_mode='Markdown',
+                reply_markup=create_go_back_markup(),
+                message_thread_id=TELEGRAM_TOPIC_ID
+            )
+        elif send_full_report:
+            bot.send_message(
+                TELEGRAM_CHAT_ID,
+                "✅ **Проблем с доставкой не найдено.**",
+                parse_mode='Markdown',
+                reply_markup=create_go_back_markup(),
+                message_thread_id=TELEGRAM_TOPIC_ID
+            )
+    except requests.exceptions.RequestException as e:
+        print(f"Network Error during delivery check: {e}")
+    except json.JSONDecodeError:
+        print("Failed to decode JSON response for orders.")
+    except Exception as e:
+        print(f"An unexpected error occurred during delivery check: {e}")
+
+
+def scheduled_delivery_checker():
+    notified_orders = set()
+    while True:
+        print(f"[{time.ctime()}] Starting scheduled delivery check.")
+        check_delivery_issues(notified_orders)
+        time.sleep(DELIVERY_CHECK_INTERVAL)
+
+def set_bot_commands(message):
+    commands = [
+        telebot.types.BotCommand("/start", "Показать кнопки с командами"),
+        telebot.types.BotCommand("/in_stock", "Показать все товары в наличии"),
+        telebot.types.BotCommand("/low_stock", "Показать товары с остатком <10"),
+        telebot.types.BotCommand("/excluded", "Показать список исключений"),
+        telebot.types.BotCommand("/check_delivery", "Проверить задержки и ошибки доставки"),
+        telebot.types.BotCommand("/exclude_sku", "Исключить SKU из отчетов"),
+        telebot.types.BotCommand("/include_sku", "Включить SKU обратно в отчеты"),
+        telebot.types.BotCommand("/get_id", "Получить ID топика"),
+    ]
+    try:
+        bot.set_my_commands(commands, scope=telebot.types.BotCommandScopeChat(message.chat.id))
+    except Exception as e:
+        print(f"Failed to set bot commands: {e}")
+
+
+if __name__ == '__main__':
+    stock_checker_thread = threading.Thread(target=scheduled_stock_checker)
+    stock_checker_thread.daemon = True
+    stock_checker_thread.start()
+    
+    delivery_checker_thread = threading.Thread(target=scheduled_delivery_checker)
+    delivery_checker_thread.daemon = True
+    delivery_checker_thread.start()
+    
+    print("Bot started and is now listening for commands. Scheduled checkers are also running.")
     bot.polling(none_stop=True)
