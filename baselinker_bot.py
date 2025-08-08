@@ -14,7 +14,7 @@ if not all([BASELINKER_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID]):
     print("FATAL ERROR: One or more environment variables are not set.")
     exit()
 
-INVENTORY_ID = "35062" # Обновлённый ID склада
+INVENTORY_ID = "35062" 
 STOCK_THRESHOLD = 5
 CHECK_INTERVAL = 3600 # 1 час
 
@@ -47,42 +47,27 @@ def get_products_from_baselinker():
         return None
 
 def get_formatted_products(products, threshold=None):
-    """Formats a list of products into a readable string with only SKU and stock."""
+    """Formats a list of products into a simple string with SKU and total stock."""
     if not products:
         return "Не удалось получить данные о товарах."
     
-    message = ""
-    items_to_report = []
+    message_lines = []
 
     for product_id, info in products.items():
         try:
             total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
             
             if threshold is None or total_stock <= threshold:
-                
-                stock_details = ""
-                for warehouse_id, stock_quantity in info.get('stock', {}).items():
-                    stock_details += f"      - `{warehouse_id}`: **{stock_quantity}**\n"
-                
-                items_to_report.append({
-                    'sku': info.get('sku', 'N/A'),
-                    'total_stock': total_stock,
-                    'stock_details': stock_details
-                })
+                sku = info.get('sku', 'N/A')
+                message_lines.append(f"{sku} - {total_stock}")
         except (ValueError, TypeError):
             continue
             
-    if not items_to_report:
+    if not message_lines:
         return "🎉 Все товары в наличии!"
 
-    for product in items_to_report:
-        message += (
-            f"▪️ SKU: `{product['sku']}`\n"
-            f"   Общий остаток: **{product['total_stock']}**\n"
-            f"   Детали по складам:\n"
-            f"{product['stock_details']}\n"
-        )
-    return message
+    # Собираем все строки в одно сообщение
+    return "\n".join(message_lines)
 
 # --- ОБРАБОТЧИКИ КОМАНД БОТА ---
 @bot.message_handler(commands=['start', 'help'])
@@ -102,9 +87,23 @@ def handle_all_products(message):
     products = get_products_from_baselinker()
     if products:
         response_message = get_formatted_products(products)
+        
+        # Разбиваем длинное сообщение на части
+        message_parts = []
+        current_message_part = ""
+        for line in response_message.split('\n'):
+            if len(current_message_part) + len(line) + 1 < 4096:
+                current_message_part += line + '\n'
+            else:
+                message_parts.append(current_message_part)
+                current_message_part = line + '\n'
+        message_parts.append(current_message_part)
+
+        for part in message_parts:
+            if part.strip():
+                bot.send_message(message.chat.id, part, parse_mode='Markdown')
     else:
-        response_message = "Не удалось получить список товаров."
-    bot.send_message(message.chat.id, response_message, parse_mode='Markdown')
+        bot.send_message(message.chat.id, "Не удалось получить список товаров.", parse_mode='Markdown')
 
 @bot.message_handler(func=lambda message: message.text == 'Товары < 5')
 @bot.message_handler(commands=['low_stock'])
@@ -138,10 +137,7 @@ def scheduled_checker():
                 for product_id in new_low_stock:
                     info = products.get(product_id)
                     total_stock = sum(int(stock) for stock in info.get('stock', {}).values())
-                    message += (
-                        f"▪️ SKU: `{info.get('sku', 'N/A')}`\n"
-                        f"   Общий остаток: **{total_stock}**\n\n"
-                    )
+                    message += f"SKU: `{info.get('sku', 'N/A')}` - **{total_stock}**\n"
                 
                 try:
                     bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown')
