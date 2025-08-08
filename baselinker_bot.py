@@ -6,6 +6,7 @@ import threading
 import time
 import logging
 from dotenv import load_dotenv
+from datetime import datetime, timedelta
 
 # Загрузка переменных окружения из .env файла
 load_dotenv()
@@ -216,7 +217,7 @@ def get_delivery_data(days=14):
                         'tracking_nr': package.get('courier_package_nr'),
                         'courier_code': package.get('courier_code'),
                         'tracking_status': package.get('tracking_status'),
-                        'tracking_url': package.get('tracking_url') # Добавлено получение tracking_url
+                        'tracking_url': package.get('tracking_url')
                     })
         else:
             logging.warning(f"No packages or an error found for order #{order_id}")
@@ -271,7 +272,7 @@ def check_delivery_issues(days):
             issue_deliveries.append({
                 'order_id': item['order_id'],
                 'tracking_nr': item['tracking_nr'],
-                'tracking_url': item['tracking_url'], # Добавлено
+                'tracking_url': item['tracking_url'],
                 'courier': item['courier_code'],
                 'status_text': status_text,
                 'status_code': status_code,
@@ -283,7 +284,7 @@ def check_delivery_issues(days):
         for item in issue_deliveries:
             delay_text = " (Задержка > 3 дней)" if item['delay'] else ""
             tracking_info = f"Трекинг: [{item['tracking_nr']}]({item['tracking_url']})" if item.get('tracking_url') else f"Трекинг: `{item['tracking_nr']}`"
-            report += f"❌ *Заказ #{item['order_id']}* ({tracking_info}){delay_text}\n" # Изменено
+            report += f"❌ *Заказ #{item['order_id']}* ({tracking_info}){delay_text}\n"
             report += f"  Курьер: {item['courier']}\n"
             report += f"  Статус: {item['status_text']} (Код: {item['status_code']})\n\n"
         logging.info(f"Report on problematic deliveries created. Found {len(issue_deliveries)} issues.")
@@ -324,7 +325,7 @@ def get_delivery_list(days):
         report_lines.append(
             f"**Заказ #{item['order_id']}**\n"
             f"  Курьер: {item['courier_code']}\n"
-            f"  {tracking_info}\n" # Изменено
+            f"  {tracking_info}\n"
             f"  Статус: {status_text}\n\n"
         )
     
@@ -341,49 +342,42 @@ def send_long_message(chat_id, text, parse_mode, reply_markup=None, topic_id=Non
     """Разбивает длинное сообщение на несколько и отправляет их."""
     max_length = 4096
     
-    # Отправляем первое сообщение, которое может быть длиннее, если оно содержит
-    # только заголовок и часть данных.
+    first_message = None
     try:
-        # Пытаемся отправить как одно сообщение
-        bot.send_message(
-            chat_id, 
-            text, 
-            parse_mode=parse_mode, 
-            reply_markup=reply_markup, 
-            message_thread_id=topic_id
-        )
-        return
+        if len(text) <= max_length:
+            first_message = bot.send_message(
+                chat_id, 
+                text, 
+                parse_mode=parse_mode, 
+                reply_markup=reply_markup, 
+                message_thread_id=topic_id
+            )
+            return first_message
     except telebot.apihelper.ApiTelegramException as e:
-        # Если ошибка связана с длиной, разбиваем сообщение
         if "MESSAGE_TOO_LONG" not in str(e):
             logging.error(f"Telegram API Error: {e}")
-            return
+            return None
     
-    # Разбиваем сообщение на части по строкам
     chunks = []
     current_chunk = ""
     lines = text.split('\n')
     
-    # Первый блок всегда содержит заголовок
     if lines and lines[0].startswith("📦 *Список доставок"):
         current_chunk = lines[0] + "\n\n"
         lines = lines[1:]
 
     for line in lines:
-        # Отделяем блоки по "Заказ #"
         if len(current_chunk) + len(line) + 1 > max_length and line.startswith('**Заказ #'):
             chunks.append(current_chunk)
             current_chunk = line + "\n"
         else:
             current_chunk += line + "\n"
     
-    # Добавляем последний блок
     chunks.append(current_chunk)
 
     for i, chunk in enumerate(chunks):
         if i == len(chunks) - 1:
-            # Отправляем последний фрагмент с кнопкой
-            bot.send_message(
+            first_message = bot.send_message(
                 chat_id, 
                 chunk.strip(), 
                 parse_mode=parse_mode, 
@@ -391,14 +385,15 @@ def send_long_message(chat_id, text, parse_mode, reply_markup=None, topic_id=Non
                 message_thread_id=topic_id
             )
         else:
-            # Отправляем промежуточные фрагменты без кнопки
             bot.send_message(
                 chat_id, 
                 chunk.strip(), 
                 parse_mode=parse_mode, 
                 message_thread_id=topic_id
             )
-        time.sleep(1) # Задержка, чтобы не превысить лимит запросов Telegram
+        time.sleep(1)
+    
+    return first_message
 
 
 # --- ФУНКЦИИ ДЛЯ АВТОМАТИЧЕСКИХ ПРОВЕРОК ---
@@ -415,17 +410,14 @@ def scheduled_stock_checker():
                 if info.get('sku') not in excluded_skus and sum(int(stock) for stock in info.get('stock', {}).values()) <= STOCK_THRESHOLD
             ]
 
-            # Сортировка по количеству
             low_stock_items_data.sort(key=lambda x: x[1], reverse=True)
             
-            # Получаем SKU для проверки уведомлений
             low_stock_skus = {sku for sku, stock in low_stock_items_data}
             new_low_stock = low_stock_skus - notified_products
             
             if new_low_stock:
                 message = f"🔥 *Низкий остаток товара!* 🔥\n\nСледующие товары требуют внимания (Остаток <= {STOCK_THRESHOLD}):\n\n"
                 
-                # Добавляем только новые SKU в сообщение
                 for sku, stock in low_stock_items_data:
                     if sku in new_low_stock:
                         message += f"SKU: `{sku}` - **{stock}**\n"
@@ -496,19 +488,19 @@ def handle_excluded_skus_command(message):
 @bot.message_handler(commands=['find_sku'])
 def handle_find_sku(message):
     try:
-        sku = message.text.split(' ', 1)[1].strip()
+        sku_to_find = message.text.split(' ', 1)[1].strip()
         products = get_products_from_baselinker()
         found_product = None
         for product_id, info in products.items():
-            if info.get('sku') == sku:
+            if info.get('sku') == sku_to_find:
                 found_product = info
                 break
         
         if found_product:
             total_stock = sum(int(stock) for stock in found_product.get('stock', {}).values())
-            response_message = f"🔍 Остаток по SKU `{sku}`: **{total_stock}**"
+            response_message = f"🔍 Остаток по SKU `{sku_to_find}`: **{total_stock}**"
         else:
-            response_message = f"🔍 Товар с SKU `{sku}` не найден."
+            response_message = f"🔍 Товар с SKU `{sku_to_find}` не найден."
         
         bot.send_message(message.chat.id, response_message, parse_mode='Markdown', message_thread_id=STOCK_TOPIC_ID)
     except IndexError:
@@ -516,44 +508,51 @@ def handle_find_sku(message):
 
 @bot.callback_query_handler(func=lambda call: call.data in ["products_in_stock", "low_stock", "excluded_skus", "main_menu", "delivery_check", "deliveries_last_3_days"])
 def handle_callback_query(call):
+    bot.answer_callback_query(call.id)
+    
     if call.data == "main_menu":
-        bot.edit_message_text(
-            "Привет! 👋\n\nВыберите одну из опций ниже:",
+        bot.send_message(
             call.message.chat.id,
-            call.message.message_id,
-            reply_markup=create_main_menu_markup()
+            "Привет! 👋\n\nВыберите одну из опций ниже:",
+            reply_markup=create_main_menu_markup(),
+            message_thread_id=call.message.message_thread_id
         )
         return
 
-    loading_message = bot.edit_message_text("⏱️ Загружаю...", call.message.chat.id, call.message.message_id)
+    loading_message = bot.send_message(call.message.chat.id, "⏱️ Загружаю...", message_thread_id=call.message.message_thread_id)
     
-    if call.data == "products_in_stock":
-        products = get_products_from_baselinker()
-        if products:
-            response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
-        else:
-            response_message = "Не удалось получить список товаров."
-        send_long_message(loading_message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
-    
-    elif call.data == "low_stock":
-        products = get_products_from_baselinker()
-        if products:
-            response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
-        else:
-            response_message = "Не удалось получить список товаров."
-        send_long_message(loading_message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
-    
-    elif call.data == "excluded_skus":
-        response_message = get_formatted_excluded_skus()
-        bot.edit_message_text(response_message, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_excluded_list_markup())
-    
-    elif call.data == "delivery_check":
-        report = check_delivery_issues(14)
-        bot.edit_message_text(report, loading_message.chat.id, loading_message.message_id, parse_mode='Markdown', reply_markup=create_go_back_markup())
+    try:
+        if call.data == "products_in_stock":
+            products = get_products_from_baselinker()
+            if products:
+                response_message = "*Список товаров в наличии:*\n\n" + get_formatted_products(products, in_stock_only=True)
+            else:
+                response_message = "Не удалось получить список товаров."
+            send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
+        
+        elif call.data == "low_stock":
+            products = get_products_from_baselinker()
+            if products:
+                response_message = f"*Список товаров с низким остатком (<{STOCK_THRESHOLD}):*\n\n" + get_formatted_products(products, threshold=STOCK_THRESHOLD)
+            else:
+                response_message = "Не удалось получить список товаров."
+            send_long_message(call.message.chat.id, response_message, 'Markdown', reply_markup=create_go_back_markup(), topic_id=STOCK_TOPIC_ID)
+        
+        elif call.data == "excluded_skus":
+            response_message = get_formatted_excluded_skus()
+            bot.send_message(call.message.chat.id, response_message, parse_mode='Markdown', reply_markup=create_excluded_list_markup(), message_thread_id=STOCK_TOPIC_ID)
+        
+        elif call.data == "delivery_check":
+            report = check_delivery_issues(14)
+            bot.send_message(call.message.chat.id, report, parse_mode='Markdown', reply_markup=create_go_back_markup(), message_thread_id=DELIVERY_TOPIC_ID)
 
-    elif call.data == "deliveries_last_3_days":
-        report = get_delivery_list(3)
-        send_long_message(loading_message.chat.id, report, 'Markdown', reply_markup=create_go_back_markup(), topic_id=DELIVERY_TOPIC_ID)
+        elif call.data == "deliveries_last_3_days":
+            report = get_delivery_list(3)
+            send_long_message(call.message.chat.id, report, 'Markdown', reply_markup=create_go_back_markup(), topic_id=DELIVERY_TOPIC_ID)
+            
+    finally:
+        bot.delete_message(loading_message.chat.id, loading_message.message_id)
+
 
 @bot.message_handler(commands=['exclude_sku'])
 def handle_exclude_sku(message):
